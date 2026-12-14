@@ -106,7 +106,7 @@ POST /api/invoices/stage
 - Unexpected server failure: HTTP 500
 - Per-party-month errors remain in the structured `errors` array and are not silently discarded.
 
-The endpoint is **administrative/manual only**. No UI controls exist yet. Paid-at-session sessions remain excluded temporarily.
+Month End can request staging for an eligible visit missing from a draft.
 
 ### Approval Integration
 
@@ -146,7 +146,7 @@ Session approval now triggers monthly invoice staging automatically. When a cand
 - If the Invoices view is visible, the UI automatically invalidates/refreshes the active invoices list via `loadInvoices()` and reopens the active invoice via `openInvoice(...)` to reflect the newly staged session without requiring a manual reload.
 
 
-Paid-at-session sessions remain excluded from staging temporarily. Paid-at-session backfill is analyzed by a read-only dry-run CLI (see [Payment Ledger Foundation](#payment-ledger-foundation) below), but no apply mode exists yet.
+Paid-at-session backfill is analyzed by a read-only dry-run CLI (see [Payment Ledger Foundation](#payment-ledger-foundation) below), but no apply mode exists yet.
 
 ## Finalized
 
@@ -411,7 +411,6 @@ The **Payments** workspace (formerly the "Unpaid" screen) now covers the normal 
 
 ### Current limitations
 
-- No overpayments or unapplied credits
 - No multi-invoice payments
 - No due dates, overdue labels, aging, reconciliation, automatic receipts, bulk receipts, or email confirmations
 - No historical paid-at-session backfill
@@ -471,7 +470,12 @@ API endpoints added:
 - No historical payment records have been created — provenance schema, service validation, and dry-run analysis exist but the backfill has not been run.
 - Paid-at-session sessions with a matching posted payment and allocation are invoice eligible. Staging links the allocation to the new invoice line so the charge and payment are both visible and the remaining balance is accurate.
 - No invoice totals changes (no `paid_cents`, `balance_cents`, or settlement-status columns on invoices).
-- Payment tracking beyond Round 3 remains unfinished: credits, multi-invoice payments, reconciliation, and month-close workflows still belong to later rounds. The implemented payment ledger, allocations, invoice payment history, and applying available funds are all functional.
+
+### Credit and single-visit invoices
+
+Confirming an overpayment records one payment and designates only the excess as credit. A separate credit entry records previously unrecorded money. Available credit belongs to the exact Bill To UUID. Draft previews propose the oldest available money up to the current balance. Finalization rechecks the amount, applies the selected credit and freezes the summary atomically. The user may hold credit for later. Reversing a credit allocation restores its availability. A void releases the automatic credit applied to the voided bill. Existing issued PDFs remain unchanged.
+
+Printing a paid session requires an approved, invoice-eligible visit and a matching posted payment. Confirmation isolates that visit from an ordinary multi-visit draft and issues its numbered, paid PDF in the same transaction. Repeating the request opens the existing invoice. Ambiguous or adjusted drafts require review.
 
 ## Invoice Library
 
@@ -584,6 +588,6 @@ The following features are **not implemented** in this round and remain out of s
 - Optional prior-invoice PDF packets
 - Email or mail delivery and delivery tracking
 - Paid-at-session backfill apply mode (dry-run only)
-- Credits, write-offs, or refunds
+- Write-offs or refunds
 - Automated multi-invoice payment allocation
-- Reconciliation and month-close workflows
+- Bank reconciliation and locking an accounting period

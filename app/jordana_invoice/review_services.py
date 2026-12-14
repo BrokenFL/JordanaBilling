@@ -1292,7 +1292,7 @@ def approve_candidate(conn: sqlite3.Connection, candidate_id: str, payload: dict
                         if session["rate_cents_snapshot"] is not None
                         else session["approved_rate_cents"]
                     )
-                    if charge_cents is not None and existing_payment["amount_cents"] != charge_cents:
+                    if charge_cents is not None and existing_payment["amount_cents"] - existing_payment["credit_cents"] != charge_cents:
                         raise ValueError(
                             f"Existing paid-at-session payment amount ({existing_payment['amount_cents']}) "
                             f"does not match session charge ({charge_cents})."
@@ -1312,6 +1312,7 @@ def approve_candidate(conn: sqlite3.Connection, candidate_id: str, payload: dict
                         session_id=session["id"],
                         billing_party_id=billing_party_id,
                         amount_cents=amount_cents,
+                        credit_cents=existing_payment["credit_cents"] if existing_payment else 0,
                         payment_date=payment_date,
                         payment_method=method_val,
                         reference_number=payload.get("reference_number") or (existing_payment["reference_number"] if existing_payment else None),
@@ -1447,7 +1448,8 @@ def approve_candidate(conn: sqlite3.Connection, candidate_id: str, payload: dict
             )
             if amount_cents is None or amount_cents <= 0:
                 raise ValueError("Payment amount must be greater than zero.")
-            if amount_cents > charge_cents:
+            credit = payload.get("confirmed_credit_cents", 0)
+            if type(credit) is not int or credit != max(0, amount_cents - charge_cents) or charge_cents <= 0:
                 raise ValueError("Amount received cannot exceed the approved session charge.")
             if amount_cents < charge_cents:
                 raise ValueError("Amount received must exactly equal the approved session charge.")
@@ -1460,6 +1462,7 @@ def approve_candidate(conn: sqlite3.Connection, candidate_id: str, payload: dict
                 session_id=session["id"],
                 billing_party_id=session["billing_party_id"],
                 amount_cents=amount_cents,
+                credit_cents=credit,
                 payment_date=payment_date,
                 payment_method=method_val,
                 reference_number=payload.get("reference_number"),
@@ -2905,6 +2908,7 @@ def _billing_summary(conn: sqlite3.Connection, person_id: str) -> dict[str, Any]
         "total_paid_cents": account["total_paid_cents"],
         "current_balance_cents": account["current_balance_cents"],
         "account_status": account["account_status"],
+        "available_credit_cents": account["available_credit_cents"],
         "total_finalized_invoices": account["total_finalized_invoices"],
     }
 

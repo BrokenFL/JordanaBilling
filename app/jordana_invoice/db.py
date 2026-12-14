@@ -994,6 +994,7 @@ CREATE TABLE IF NOT EXISTS payments (
     REFERENCES billing_parties(billing_party_id),
   amount_cents INTEGER NOT NULL
     CHECK (amount_cents > 0),
+  credit_cents INTEGER NOT NULL DEFAULT 0 CHECK (credit_cents BETWEEN 0 AND amount_cents),
   received_at TEXT NOT NULL,
   method TEXT NOT NULL DEFAULT 'other',
   reference_number TEXT,
@@ -1032,6 +1033,7 @@ CREATE TABLE IF NOT EXISTS payment_allocations (
     REFERENCES invoice_line_items(invoice_line_item_id),
   amount_cents INTEGER NOT NULL
     CHECK (amount_cents > 0),
+  credit_cents INTEGER NOT NULL DEFAULT 0 CHECK (credit_cents BETWEEN 0 AND amount_cents),
   status TEXT NOT NULL DEFAULT 'active'
     CHECK (status IN ('active', 'reversed')),
   reversed_at TEXT,
@@ -1856,6 +1858,18 @@ def _apply_migration_026(conn: sqlite3.Connection) -> None:
     )
 
 
+MIGRATION_027_PAYER_CREDITS = "027_payer_credits"
+
+
+def _apply_migration_027(conn: sqlite3.Connection) -> None:
+    # Legacy unapplied funds may be pending corrections. Only explicitly
+    # designated amounts can be spent automatically.
+    for table in ("payments", "payment_allocations"):
+        add_columns(conn, table, {
+            "credit_cents": "INTEGER NOT NULL DEFAULT 0 CHECK (credit_cents BETWEEN 0 AND amount_cents)"
+        })
+
+
 MIGRATIONS: list[tuple[str, object]] = [
     (CURRENT_SCHEMA_VERSION, _apply_migration_001),
     (MIGRATION_002_MONTHLY_INVOICE_IDENTITY, _apply_migration_002),
@@ -1883,6 +1897,7 @@ MIGRATIONS: list[tuple[str, object]] = [
     (MIGRATION_024_MONTH_CLOSE, _apply_migration_024),
     (MIGRATION_025_HISTORICAL_REVIEW, _apply_migration_025),
     (MIGRATION_026_CORRECTED_RECEIPTS, _apply_migration_026),
+    (MIGRATION_027_PAYER_CREDITS, _apply_migration_027),
 ]
 
 

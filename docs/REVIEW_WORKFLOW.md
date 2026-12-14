@@ -228,7 +228,8 @@ For paid at session:
 
 1. approval commits the session and financial action transactionally
 2. one payment and allocation are created or validated idempotently
-3. invoice staging reports that it is not required
+3. staging links the allocation to the charge on the draft
+4. **Print Paid Invoice** finalizes just this visit. **Print Receipt** opens the payment receipt.
 
 After success, stale state clears, the overlay closes, the item refreshes or is removed, focus is restored, and confirmation appears. On genuine failure, the overlay remains open and controls re-enable.
 
@@ -344,7 +345,7 @@ billing party, rate rules, and shorthand evidence. Jordana should still inspect
 the refreshed duration, time category, service mode, billing treatment, and rate
 before approval; the app must not silently approve the row.
 
-Raw snapshot replay recovery is available in the app from the `Reconciliation`
+Raw snapshot replay recovery is available in the app from the `Month End → Advanced calendar recovery`
 screen and in the CLI through `calendar-reconcile`. The app requires a month
 selection and a dry-run review before `Apply Safe Recovery` is enabled. Dry-run
 reports missing sessions, extra sessions, possible duplicates, newer edited
@@ -357,7 +358,7 @@ later source changes create review warnings instead of changing approved
 session values.
 
 For the June 2026 recovery after installation, Jordana should open
-`Reconciliation`, select `June 2026`, run `Dry Run`, review every bucket, then
+`Month End → Advanced calendar recovery`, select `June 2026`, run `Dry Run`, review every bucket, then
 click `Apply Safe Recovery` only if the summary is understood. Apply mode shows
 `Safe Recovery Summary` plus a verified backup path. Missing recovered sessions
 then appear in `Review Queue` as pending review rows and in `Sessions` when the

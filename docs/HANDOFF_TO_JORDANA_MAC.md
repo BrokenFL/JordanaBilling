@@ -261,8 +261,8 @@ The application does not currently:
 
 - send invoices by email or mail
 - track invoice delivery
-- process credits, refunds, or write-offs
-- perform formal reconciliation or month close
+- process refunds or write-offs
+- lock an accounting period or reconcile against a bank statement
 - automatically allocate one payment across multiple invoices
 - apply the historical paid-at-session analyzer to production data
 

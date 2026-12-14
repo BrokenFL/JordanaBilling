@@ -58,7 +58,7 @@ def get_financial_summary(
             LEFT JOIN invoice_line_items li ON li.invoice_line_item_id = pa.invoice_line_item_id
             LEFT JOIN invoices i ON i.invoice_id = li.invoice_id
             WHERE pa.status = 'active' AND p.status = 'posted'
-              AND ((li.invoice_line_item_id IS NOT NULL AND i.status = 'finalized' AND {invoice_month} = ?)
+              AND ((li.invoice_line_item_id IS NOT NULL AND i.status IN ('draft','finalized') AND {invoice_month} = ?)
                 OR (li.invoice_line_item_id IS NULL AND substr(s.session_date, 1, 7) = ?))""",
         (selected_month, selected_month),
     ).fetchone()[0] or 0)

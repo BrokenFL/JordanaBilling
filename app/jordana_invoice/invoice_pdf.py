@@ -945,7 +945,7 @@ def _build_pdf_footer(
 
     summary = render.get("account_summary")
 
-    if summary and (summary.get("prior_unpaid_balance_cents", 0) > 0 or summary.get("current_invoice_paid_cents", 0) > 0):
+    if summary and (summary.get("prior_unpaid_balance_cents") or summary.get("current_invoice_paid_cents") or summary.get("available_credit_cents")):
         summary_label_style = ParagraphStyle(
             "SummaryLabel",
             parent=body_style,
@@ -977,15 +977,8 @@ def _build_pdf_footer(
         )
 
         has_prior = summary.get("prior_unpaid_balance_cents", 0) > 0
-        has_payments = summary.get("current_invoice_paid_cents", 0) > 0
-
-        rows_data = []
-        rows_data.append(("Current Charges", summary["current_invoice_total_display"]))
-        if has_payments:
-            rows_data.append(("Payments Applied", f"-{summary['current_invoice_paid_display']}"))
-            rows_data.append(("Current Invoice Balance", summary["current_invoice_balance_display"]))
-        if has_prior:
-            rows_data.append(("Prior Unpaid Balance", summary["prior_unpaid_balance_display"]))
+        from .invoice_rendering import invoice_summary_rows
+        rows_data = invoice_summary_rows(summary)
 
         summary_rows = []
         span_cmds = []
@@ -998,7 +991,7 @@ def _build_pdf_footer(
 
         total_row_idx = len(summary_rows)
         summary_rows.append([
-            para("TOTAL AMOUNT DUE", total_due_label_style), "", "", "",
+            para("PAID IN FULL" if render.get("suppress_payment_instructions") else "TOTAL AMOUNT DUE", total_due_label_style), "", "", "",
             para(summary["total_amount_due_display"], total_due_amount_style),
         ])
         span_cmds.append(("SPAN", (0, total_row_idx), (3, total_row_idx)))

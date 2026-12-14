@@ -14,8 +14,7 @@
         <nav>
           <a class="active" href="/review" id="reviewNav">Review Queue <span id="navNeeds" class="count">0</span></a>
           <a href="#" id="calendarImportNav">Calendar Import</a>
-          <a href="#" id="reconciliationNav">Reconciliation</a>
-          <a href="/month-close" id="monthCloseNav">Month Close</a>
+          <a href="/month-close" id="monthCloseNav">Month End</a>
           <a href="#" id="clientsNav">Billing Relationships</a>
           <a href="#" id="peopleNav">Clients</a>
           <a href="#" id="rateCardNav">Rate Card</a>
@@ -310,11 +309,11 @@
 
         <section class="settings-view" id="reconciliationView" hidden>
           <div class="crm-header">
-            <div><h2>Reconciliation</h2><p>Recover eligible raw calendar rows through the existing calendar-reconcile workflow.</p></div>
+            <div><h2>Calendar recovery</h2><p>Check for missing or duplicate visits. Preview any changes before applying them.</p></div><div><button id="backToMonthEnd">Back to Month End</button></div>
           </div>
           <section class="settings-card reconciliation-card">
             <div class="crm-tools reconciliation-toolbar">
-              <label class="field inline-field">Month<input id="reconciliationMonth" type="month" /></label>
+              <label class="field inline-field">Month<select id="reconciliationMonth"></select></label>
               <button id="reconciliationDryRunBtn" class="save">Dry Run</button>
               <button id="reconciliationApplyBtn" class="approve" disabled>Apply Safe Recovery</button>
             </div>
@@ -329,14 +328,13 @@
 
         <section class="settings-view" id="monthCloseView" hidden>
           <div class="crm-header">
-            <div><h2>Month Close</h2><p>One focused check from calendar capture through receipts.</p></div>
+            <div><h2>Month End Review</h2><p>Check your appointments, invoices and payments for one month.</p></div>
           </div>
           <section class="settings-card">
             <div class="crm-tools reconciliation-toolbar">
-              <label class="field inline-field">Service month<input id="monthCloseMonth" type="month" /></label>
-              <button id="runMonthCloseBtn" class="save">Run Month Close Check</button>
+              <label class="field inline-field">Service month<select id="monthCloseMonth"></select></label>
+              <button id="runMonthCloseBtn" class="save">Check again</button>
             </div>
-            <div class="help">Checks use calendar captures taken after appointments ended, including backfills. Future-only entries do not create missing-appointment warnings.</div>
           </section>
           <div id="monthCloseStatus" class="month-close-status" role="status"></div>
           <div class="summary-cards financial-summary-cards month-close-money" aria-live="polite">
@@ -344,8 +342,13 @@
             <div class="summary-card"><div class="summary-card-label">Total Invoiced</div><div class="summary-card-value" id="monthCloseInvoiced">$0.00</div><div class="summary-card-note">Finalized for this service month</div></div>
             <div class="summary-card"><div class="summary-card-label">Payments Applied</div><div class="summary-card-value" id="monthClosePayments">$0.00</div><div class="summary-card-note">Applied to this service month</div></div>
             <div class="summary-card"><div class="summary-card-label">Outstanding</div><div class="summary-card-value" id="monthCloseOutstanding">$0.00</div><div class="summary-card-note">For this service month only</div></div>
+            <div class="summary-card"><div class="summary-card-label">Client Credits</div><div class="summary-card-value" id="monthCloseCredits">$0.00</div><div class="summary-card-note">Available now across all months</div></div>
           </div>
           <div id="monthCloseChecks" class="month-close-checks"><div class="empty-state">Choose a month and run the check.</div></div>
+          <div class="month-tools">
+            <button id="compareMonthEnd">Compare with iPhone calendar</button>
+            <button id="recoveryTool">Advanced calendar recovery</button>
+          </div>
         </section>
 
         <section class="crm-view" id="clientsView" hidden>
@@ -447,9 +450,6 @@
               <button id="newInvoiceBtn" class="save">Create Invoice</button>
             </div>
           </div>
-          <div class="financial-summary-toolbar">
-            <label class="field">Service month totals<input id="invoiceSummaryMonth" type="month" /></label>
-          </div>
           <div class="summary-cards financial-summary-cards" id="invoiceSummaryCards" aria-live="polite">
             <div class="summary-card"><div class="summary-card-label">Total Billable</div><div class="summary-card-value" id="invoiceBillableValue">$0.00</div><div class="summary-card-note">Approved sessions in this service month</div></div>
             <div class="summary-card"><div class="summary-card-label">Total Invoiced</div><div class="summary-card-value" id="invoiceInvoicedValue">$0.00</div><div class="summary-card-note">Finalized for this service month</div></div>
@@ -482,12 +482,31 @@
             <div><h2>Payments</h2><p>Record payments, review outstanding and paid invoices, and browse the payment ledger.</p></div>
           </div>
           <div class="financial-summary-toolbar">
-            <label class="field">Service month<input id="paymentsSummaryMonth" type="month" /></label>
+            <label class="field">Service Period<select id="paymentsSummaryMonth"></select></label>
+            <button id="addCreditBtn">Record Credit</button>
           </div>
           <div class="summary-cards financial-summary-cards" id="paymentsSummaryCards" aria-live="polite">
             <div class="summary-card"><div class="summary-card-label">Payments Applied</div><div class="summary-card-value" id="paymentsAppliedValue">$0.00</div><div class="summary-card-note">Applied to this service month</div></div>
             <div class="summary-card"><div class="summary-card-label">Outstanding</div><div class="summary-card-value" id="paymentsOutstandingValue">$0.00</div><div class="summary-card-note">For this service month only</div></div>
           </div>
+          <details id="payerCredits" class="month-close-check informational" hidden>
+            <summary id="creditSummary"></summary>
+            <p>Credits carry forward to the next invoice for the same Bill To. You can hold them back at finalization.</p>
+            <div id="creditList"></div>
+          </details>
+          <dialog id="creditDialog" class="credit-dialog">
+            <form id="creditForm">
+              <h3>Record a client credit</h3>
+              <p>Use this only for money you haven't recorded yet. If you already recorded the invoice amount, enter just the extra payment.</p>
+              <label class="field">Bill To<select name="billing_party_id" required></select></label>
+              <label class="field">Credit amount ($)<input name="amount" type="number" min="0.01" step="0.01" required></label>
+              <label class="field">Date received<input name="payment_date" type="date" required></label>
+              <label class="field">Method<select name="payment_method" required><option value="">Choose method</option><option value="zelle">Zelle</option><option value="check">Check</option><option value="cash">Cash</option><option value="ach">ACH</option><option value="card">Card</option><option value="other">Other</option></select></label>
+              <label class="field">Reference (optional)<input name="reference_number"></label>
+              <div id="creditError" role="alert"></div>
+              <div class="actions"><button type="button" id="cancelCredit">Cancel</button><button type="submit" class="save">Save Credit</button></div>
+            </form>
+          </dialog>
           <div class="payments-tabs" id="paymentsTabs">
             <button class="payments-tab active" data-payments-tab="outstanding">Outstanding</button>
             <button class="payments-tab" data-payments-tab="paid">Paid</button>
@@ -542,7 +561,7 @@
             <h3 id="monthlyCalendarHeading">Monthly Calendar Comparison</h3>
             <p>Compare the iPhone calendar export with Jordana’s approved sessions. Every timed calendar event stays visible for manual review.</p>
             <form id="monthlyCalendarForm" class="monthly-calendar-controls">
-              <label class="field">Month<input type="month" id="monthlyCalendarMonth" min="2000-01" max="2099-12" required /></label>
+              <label class="field">Month<select id="monthlyCalendarMonth" required></select></label>
               <label class="field">Calendar export CSV<input type="file" id="monthlyCalendarFile" accept=".csv,text/csv" required /></label>
               <button type="submit" class="save" id="monthlyCalendarCompare">Compare Month</button>
             </form>

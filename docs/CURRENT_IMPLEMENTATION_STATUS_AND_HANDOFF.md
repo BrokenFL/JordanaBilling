@@ -2,6 +2,16 @@
 
 This document supersedes older uploaded handoffs and stale repository notes. Newer repository code, schema, migrations, tests, and explicit decisions remain authoritative.
 
+## Test.47 — Month End and payments
+
+See [the update guide](TEST_RELEASE_NOTES.md) for the five workflow changes. The
+Month End review is read-only until the user selects an action. An unpaid balance
+alone does not block completion. Calendar recovery retains its preview and backup.
+Migration 027 adds explicit credit amounts to payments and allocations. Existing
+unapplied amounts require review. Finalization checks the proposed credit again
+inside the write transaction and freezes the invoice summary. For a single paid
+visit, that same transaction isolates its line and leaves the other visits in draft.
+
 ## Test.44 — stable working directory after updates
 
 The supplied sanitized diagnostic report identifies `FileNotFoundError` at

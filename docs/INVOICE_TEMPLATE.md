@@ -68,10 +68,12 @@ ReportLab's PDF path imports Pillow (`PIL.Image`) at runtime, and draft packet P
 
 When an invoice contains prior unpaid balances or payments applied, the standard single-row "TOTAL DUE" block is replaced with a multi-row structured table displaying:
 1. **Current Charges**: Total charges generated during the current period.
-2. **Payments Applied**: Total payments allocated to the current invoice.
+2. **Payments Applied** shows direct payments. **Previous Credit Applied** separately deducts the portion covered by earlier credit.
 3. **Current Invoice Balance**: The remaining balance for the current invoice.
 4. **Prior Unpaid Balance**: Unpaid balance from prior finalized non-void invoices.
 5. **TOTAL AMOUNT DUE**: The final sum of current balance and prior unpaid balance (rendered with large, bold text).
+
+**Credit Held for Future Visits** shows any credit left after the deduction. A paid visit printed on its own shows **PAID IN FULL** with zero due and omits payment instructions and prior bills.
 
 Below the table, if there are prior unpaid invoices, a detailed right-aligned sub-list specifies each prior invoice number, date, and its remaining unpaid balance.
 

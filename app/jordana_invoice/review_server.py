@@ -123,6 +123,8 @@ from .month_close import get_month_close_report
 from .monthly_calendar_review import compare_monthly_calendar
 from .payment_services import (
     apply_available_funds,
+    available_credits,
+    record_credit,
     get_payment_detail_view,
     list_all_payments,
     list_invoice_payment_history,
@@ -486,6 +488,12 @@ def is_safe_validation_error(error: Exception) -> bool:
             "Only a finalized invoice can accept a payment.",
             "Invoice is already fully paid.",
             "Payment amount cannot exceed the current invoice balance.",
+            "Available credit changed. Update the preview before finalizing.",
+            "The balance changed. Review the payment and credit again.",
+            "Choose an active Bill To and try again.",
+            "Open Month End to review the paid session and its invoice.",
+            "Review this draft in Invoices before printing.",
+            "Reverse the mixed payment allocation before voiding this invoice.",
             "Invoice line is missing a source session and cannot accept a payment.",
             "Payment Bill To party does not match the invoice Bill To party.",
             # Payment corrections
@@ -893,6 +901,22 @@ def make_handler(
                 if parsed.path == "/api/service-catalog":
                     self.send_json(list_services(self.conn(), first(parse_qs(parsed.query), "include_inactive") == "1"))
                     return
+                if parsed.path == "/api/credit-payers":
+                    rows = self.conn().execute("""SELECT billing_party_id, billing_name, billing_email, billing_phone
+                        FROM billing_parties WHERE active=1 ORDER BY billing_name COLLATE NOCASE""")
+                    self.send_json([dict(row) for row in rows])
+                    return
+                if parsed.path == "/api/service-months":
+                    rows = self.conn().execute("""
+                        SELECT substr(session_date,1,7) AS month FROM sessions
+                        UNION SELECT substr(start_at,1,7) FROM raw_calendar_snapshots
+                        UNION SELECT substr(billing_period_start,1,7) FROM invoices
+                        UNION SELECT substr(received_at,1,7) FROM payments""")
+                    self.send_json({"months": [row[0] for row in rows if row[0]]})
+                    return
+                if parsed.path == "/api/credits":
+                    self.send_json({"items": available_credits(self.conn())})
+                    return
                 if parsed.path == "/api/financial-summary":
                     query = parse_qs(parsed.query)
                     self.send_json(get_financial_summary(self.conn(), first(query, "month") or None))
@@ -1034,7 +1058,7 @@ def make_handler(
                     invoice_id = parsed.path.strip("/").split("/")[2]
                     query = parse_qs(parsed.query)
                     preview_payload = _load_finalization_preview_payload(invoice_id, first(query, "token"))
-                    data = get_invoice(self.conn(), invoice_id)
+                    data = get_invoice(self.conn(), invoice_id, apply_credit=preview_payload.get("apply_credit", True))
                     if data["invoice"]["status"] != "draft":
                         self.send_json({"ok": False, "error": "Finalization PDF preview is only available for draft invoices."}, status=400)
                         return
@@ -1478,12 +1502,27 @@ def make_handler(
                     body = generate_draft_packet_pdf_bytes(documents)
                     self.send_pdf(body, "Jordana_Draft_Invoice_Packet.pdf")
                     return
+                if parsed.path == "/api/credits":
+                    payload = parse_record_payment_request(data).to_payload()
+                    if not all(isinstance(payload.get(k), str) for k in ("billing_party_id", "request_id")):
+                        raise ValueError("Choose an active Bill To and try again.")
+                    self.send_json(record_credit(self.conn(), party_id=payload["billing_party_id"],
+                        amount_cents=payload.get("amount_cents"), payment_date=payload.get("payment_date"),
+                        payment_method=payload.get("payment_method"), reference_number=payload.get("reference_number"),
+                        request_id=payload["request_id"]))
+                    return
+                if parsed.path.startswith("/api/payments/") and parsed.path.endswith("/paid-invoice"):
+                    if data.get("confirmed") is not True:
+                        raise ValueError("Explicit finalization confirmation is required.")
+                    self.send_json(finalize_invoice(self.conn(), "", paid_visit_payment_id=parsed.path.split("/")[3]))
+                    return
                 if parsed.path.startswith("/api/invoices/") and parsed.path.endswith("/payments"):
                     invoice_id = parsed.path.strip("/").split("/")[2]
                     req = parse_record_payment_request(data)
                     self.send_json(
                         record_invoice_payment(
                             self.conn(),
+                            confirmed_credit_cents=req.to_payload().get("confirmed_credit_cents", 0),
                             invoice_id=invoice_id,
                             payment_date=req.to_payload().get("payment_date") or "",
                             amount_cents=req.to_payload().get("amount_cents"),
@@ -1616,6 +1655,8 @@ def make_handler(
                             raise ValueError("Explicit finalization confirmation is required.")
                         self.send_json(finalize_invoice(
                             self.conn(), invoice_id,
+                            apply_credit=req.to_payload().get("apply_credit", True),
+                            expected_credit_cents=req.to_payload().get("expected_credit_cents"),
                             expected_revision=req.to_payload().get("expected_revision"),
                             insurance_coding_included=bool(req.to_payload().get("insurance_coding_included")),
                             insurance_diagnosis_code=str(req.to_payload().get("insurance_diagnosis_code") or ""),

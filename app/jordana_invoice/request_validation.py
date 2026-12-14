@@ -378,6 +378,7 @@ def parse_approve_session_request(payload: Any) -> ApproveSessionRequest:
     _optional_str(data, "payment_status")
     _optional_str(data, "appointment_status")
     _optional_str(data, "billing_treatment")
+    _optional_int_not_bool(data, "confirmed_credit_cents")
     _optional_str_or_int(data, "amount_received")
     _optional_str(data, "payment_date")
     _optional_str(data, "payment_method")
@@ -1450,6 +1451,8 @@ def parse_preview_finalize_request(payload: Any) -> PreviewFinalizeRequest:
     _optional_bool(data, "insurance_coding_included")
     _optional_str(data, "insurance_diagnosis_code")
     _optional_bool(data, "cancellation_policy_included")
+    _optional_bool(data, "apply_credit")
+    _optional_int_not_bool(data, "expected_credit_cents")
     return PreviewFinalizeRequest(payload=data)
 
 
@@ -1468,6 +1471,8 @@ def parse_finalize_invoice_request(payload: Any) -> FinalizeInvoiceRequest:
     _optional_bool(data, "insurance_coding_included")
     _optional_str(data, "insurance_diagnosis_code")
     _optional_bool(data, "cancellation_policy_included")
+    _optional_bool(data, "apply_credit")
+    _optional_int_not_bool(data, "expected_credit_cents")
     return FinalizeInvoiceRequest(confirmed=confirmed, payload=data)
 
 
@@ -1530,6 +1535,8 @@ def parse_print_preview_request(payload: Any) -> PrintPreviewRequest:
     _optional_bool(data, "insurance_coding_included")
     _optional_str(data, "insurance_diagnosis_code")
     _optional_bool(data, "cancellation_policy_included")
+    _optional_bool(data, "apply_credit")
+    _optional_int_not_bool(data, "expected_credit_cents")
     return PrintPreviewRequest(payload=data)
 
 
@@ -1618,6 +1625,7 @@ def parse_record_payment_request(payload: Any) -> RecordPaymentRequest:
     _optional_str(data, "reference_number")
     _optional_str(data, "received_from_name")
     _optional_str(data, "administrative_note")
+    _optional_int_not_bool(data, "confirmed_credit_cents")
     return RecordPaymentRequest(payload=data)
 
 

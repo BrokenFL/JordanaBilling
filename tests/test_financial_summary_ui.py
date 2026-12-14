@@ -11,7 +11,7 @@ class FinancialSummaryUiTests(unittest.TestCase):
         js = (ROOT / "app/jordana_invoice/static/review.js").read_text(encoding="utf-8")
 
         for element_id in (
-            "invoiceSummaryMonth",
+            "invoiceDraftMonthFilter",
             "invoiceBillableValue",
             "invoiceInvoicedValue",
             "paymentsSummaryMonth",

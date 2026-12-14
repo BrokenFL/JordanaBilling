@@ -1,3 +1,17 @@
+# Jordana Billing v0.1.0-test.47
+
+Controlled beta, package version `0.1.0.post47`.
+
+## What’s new
+
+- Open **Month End** to review one service month. Start with the items that need attention. You can open a draft or check an appointment directly from the list.
+- The separate Reconciliation tab has moved to **Month End → Advanced calendar recovery**. Use it if a visit appears missing or duplicated.
+- When a client overpays, enter the full payment and choose **Keep as credit**. If you already recorded the amount due, use **Payments → Record Credit** for only the unrecorded extra. The next invoice for that Bill To shows the credit and applies it when finalized. You can hold it for later.
+- After approving a paid visit, choose **Print Paid Invoice** or **Print Receipt**. You can also find the visit under **Payments → Paid**. Other visits stay on their draft.
+- Choose the service period from a dropdown in Invoices and Payments.
+
+Use **Check for Updates → Update and restart** in the installed app.
+
 # Jordana Billing v0.1.0-test.46
 
 Controlled beta, package version `0.1.0.post46`.

@@ -72,8 +72,12 @@ def _receipt_render_model(snapshot: dict[str, Any]) -> dict[str, Any]:
         note_parts.append(f"Reference: {snapshot['reference_number']}")
     if snapshot.get("received_from_name"):
         note_parts.append(f"Received from: {snapshot['received_from_name']}")
-    if int(snapshot.get("unapplied_cents") or 0) > 0:
-        note_parts.append(f"Unapplied amount: {format_money(snapshot.get('unapplied_cents'))}")
+    credit = int(snapshot.get("credit_cents") or 0)
+    if credit:
+        note_parts.append(f"Credit held for future visits {format_money(credit)}")
+    other = int(snapshot.get("unapplied_cents") or 0) - credit
+    if other > 0:
+        note_parts.append(f"Unapplied amount: {format_money(other)}")
     if snapshot.get("paid_in_full"):
         note_parts.append("Paid in full.")
 

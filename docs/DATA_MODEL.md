@@ -292,6 +292,10 @@ No uniqueness constraints prevent multiple payments to one session, one payment 
 
 Finalized invoice charges and finalized document snapshots are immutable. Payment records and allocations are a separate audited ledger and may be created, allocated, reversed, or voided after invoice finalization. Payments may be applied to finalized invoices.
 
+### Payer credit
+
+`payments.credit_cents` records the portion intentionally designated as credit. Active `payment_allocations.credit_cents` track its use. Available credit is the smaller of unspent designated credit and unapplied money on a posted payment. Only the same billing party UUID can spend it. Payment totals count the original receipt once. Applying credit reduces a balance without adding new cash.
+
 ### Unapplied Payment Amount
 
 Unapplied money is the payment amount minus the sum of active allocation amounts for that payment. This is computed by the application, not stored as a column.
@@ -388,11 +392,8 @@ A local command-line interface is available in `app/jordana_invoice/payment_back
 
 - No apply mode exists — only the read-only dry-run analyzer and its CLI are available.
 - No historical payment records have been created — provenance schema, service validation, and dry-run analysis exist but the backfill has not been run.
-- No paid-at-session eligibility transition.
 - No `paid_cents`, `balance_cents`, or settlement-status columns on invoices — paid and balance amounts are derived dynamically from the payment ledger.
-- Paid-at-session sessions remain excluded from invoicing.
-- Credits, multi-invoice payments, reconciliation, and month-close workflows remain unfinished.
-- Account statements, delivery, credits, and reconciliation remain unimplemented. Manual one-payment receipts are implemented separately with immutable receipt snapshots.
+- Account statements and bank reconciliation remain unimplemented. Manual one-payment receipts are implemented separately with immutable receipt snapshots.
 
 Corrected payment receipts are stored in `corrected_receipts`, linked to a
 posted payment, one active allocation, its finalized invoice line, the original

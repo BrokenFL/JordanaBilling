@@ -53,7 +53,7 @@ This is not a general multi-user billing platform. It is implemented and tested 
 - Transaction-safe numbering and immutable invoice snapshots
 - Local multi-page PDF generation
 - Service-month financial summaries for approved billable sessions, finalized invoices, applied payments, and outstanding balance
-- Month Close screen with capture-run, past-evidence, UTC duplicate, review, invoice-coverage, payment, and receipt-filing checks
+- Month End review with action links, service-month totals and expandable check details
 - Local sanitized Report Issue diagnostic bundles for focused support
 
 ## Quick Start
@@ -226,7 +226,7 @@ staged Sheet evidence idempotently.
 
 For raw-row recovery where the Sheet evidence is already preserved in SQLite but
 some derived candidates or sessions are missing, use the in-app
-`Reconciliation` screen. Choose a month, run `Dry Run`, review missing sessions,
+`Month End → Advanced calendar recovery` screen. Choose a month, run `Dry Run`, review missing sessions,
 extra sessions, possible duplicates, edited event versions, excluded/non-client
 billing issues, and approved records requiring manual review, then use
 `Apply Safe Recovery` only when the dry-run output is understood.
@@ -269,7 +269,7 @@ private backup and every unchanged recovery action can be reversed.
 For June 2026 recovery after installing the current test release:
 
 1. Open `Jordana Billing`.
-2. Click `Reconciliation`.
+2. Click `Month End → Advanced calendar recovery`.
 3. Select `June 2026`.
 4. Click `Dry Run` and review all six buckets.
 5. Click `Apply Safe Recovery` only after reviewing the dry-run output.
@@ -284,6 +284,12 @@ The `Sessions` sidebar screen uses the same appointment ledger as `Reports/Jorda
 Its review-status filter intentionally contains only `All` and `Needs Classification`.
 
 The `Rate Card` sidebar screen supports global rates plus one-client, clients-together, and billing-relationship exceptions. Replace and End actions preserve rate-rule history, immediately refresh unapproved session suggestions, and never rewrite approved sessions or finalized invoices.
+
+### Payments and printing
+
+Choose a service period from the Invoices or Payments dropdown. For a paid visit, select **Print Paid Invoice** after approval or in **Payments → Paid**. Confirming issues a numbered invoice for that visit. Other visits stay on the draft. Reprinting opens the issued PDF. **Print Receipt** remains separate.
+
+Enter the full amount received for a new overpayment and confirm **Keep as credit**. If only the amount due was recorded earlier, use **Payments → Record Credit** for the unrecorded excess only. Check **Available credit** first to avoid recording money twice. The next eligible invoice for that Bill To previews the deduction. Finalizing applies it unless you deselect it. Any remainder carries forward. For an existing finalized invoice, open the payment and use **Apply Available Funds**. Previously issued PDFs remain unchanged.
 
 The `Payments` sidebar screen lists outstanding and paid finalized invoices, includes posted paid-at-session session payments in the Paid view, supports payment entry and corrections, and exposes a payment ledger. A paid finalized invoice can have a separately linked corrected receipt for an explicitly entered session-type display correction; the invoice, original receipt, allocations, and paid status remain unchanged. Paid-at-session sessions also stage to invoices; their existing payment allocations attach to the invoice lines so charges, payments, and remaining balances stay visible. Outstanding, Paid, and All Payments can be filtered by invoice/service period and sort by Bill To/client first name. Its summary cards show finalized invoice value and posted payment receipts for a selected month plus the current outstanding balance. The `Invoices` screen shows the same shared finalized and outstanding totals alongside current draft value. Both screens use the same `/api/financial-summary` backend calculation so a future dashboard can reuse it without redefining accounting logic. Multi-invoice payment entry and formal reconciliation remain unfinished.
 

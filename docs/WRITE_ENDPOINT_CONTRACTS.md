@@ -16,6 +16,13 @@ All write endpoints share these common request requirements:
 - **Origin header** (for mutating methods): if present, must be `http://` + valid localhost (403 if invalid)
 - **Malformed JSON**: 400 with `{"ok": false, "error": "Malformed JSON in request body."}`
 
+## Test.47 additions
+
+- `POST /api/credits` records unentered money for an active `billing_party_id`. Supply a unique `request_id`, positive `amount_cents`, `payment_date`, `payment_method` and optional `reference_number`. Duplicate requests fail without a second payment.
+- Invoice payment and paid-at-session approval require `confirmed_credit_cents` equal to any excess. An unconfirmed excess fails validation.
+- Invoice preview and finalization accept `apply_credit` (default true). Finalization checks `expected_credit_cents` when supplied and rejects stale proposals before committing.
+- `POST /api/payments/{payment_id}/paid-invoice` requires `confirmed: true`. It issues or retrieves the single paid visit invoice. Ambiguous or ineligible records fail validation. Failure rolls back any draft split.
+
 Common error response shapes:
 
 - Safe validation error: `{"ok": false, "error": "<safe message>"}`, status 400 (or 404 for "Account not found."/"Billing party not found.")
@@ -125,7 +132,7 @@ through the existing Review endpoints.
 - **DB tables**: `sessions`, `session_participants`, `calendar_aliases`, `audit_log`, `review_items`, `invoices`, `invoice_line_items`, `payments`, `payment_allocations` (for paid-at-session)
 - **Idempotent**: yes — re-approving an already-approved candidate returns current state without duplicating
 - **Invoice staging**: for invoice billing, staging is attempted after approval commit; staging warnings do not roll back approval; staging errors are sanitized via `sanitize_staging_error_message`
-- **Paid-at-session**: approval creates/validates payment and allocation transactionally; staging reports `not_required`
+- **Paid-at-session**: approval validates the payment and allocation transactionally, then attempts staging
 - **Existing tests**: `test_review_services.py`, `test_staging_api.py`, `test_approval_staging.py`, `test_paid_at_session_apply.py`
 - **Missing contract coverage**: HTTP-level approval success shape including `invoice_staging` envelope; idempotent re-approval at HTTP level
 

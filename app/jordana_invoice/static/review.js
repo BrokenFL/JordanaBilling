@@ -457,9 +457,31 @@ const participantState = (p) => ({
   relationship_role: p.relationship_role
 });
 
+function easternToday() {
+  return new Intl.DateTimeFormat("sv-SE", {timeZone:"America/New_York", year:"numeric", month:"2-digit", day:"2-digit"}).format(new Date());
+}
+
 function currentLocalMonth() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  return easternToday().slice(0, 7);
+}
+
+function periodOptions(select, month, options = [], all = false) {
+  const values = new Set(options.map(option => option.value).filter(value => monthLabelFromYearMonth(value)));
+  const [year, number] = currentLocalMonth().split("-").map(Number);
+  for (let offset = 0; offset < 36; offset++) {
+    values.add(new Date(Date.UTC(year, number - 1 - offset, 1)).toISOString().slice(0, 7));
+  }
+  if (month) values.add(month);
+  select.replaceChildren();
+  if (all) select.add(new Option("All months", ""));
+  for (const value of [...values].sort().reverse()) select.add(new Option(monthLabelFromYearMonth(value), value));
+  select.value = month;
+}
+
+async function calendarMonths(select, month) {
+  periodOptions(select, month);
+  const data = await api("/api/service-months");
+  periodOptions(select, select.value || month, data.months.map(value => ({value})));
 }
 
 function summaryMoney(value) {
@@ -480,28 +502,17 @@ function renderFinancialSummary(data) {
 }
 
 async function loadFinancialSummary() {
-  const month = state.financialSummary.month || currentLocalMonth();
+  if ($("paymentsView").hidden && $("invoicesView").hidden) return;
+  const payments = !$("paymentsView").hidden;
+  const month = payments ? state.payments.billingMonth : state.invoiceLibrary.billingMonth;
+  const cards = $(payments ? "paymentsSummaryCards" : "invoiceSummaryCards");
+  cards.hidden = !month;
   state.financialSummary.month = month;
-  ["invoiceSummaryMonth", "paymentsSummaryMonth"].forEach(id => {
-    const input = $(id);
-    if (!input) return;
-    input.value = month;
-    input.onchange = async () => {
-      if (!input.value) return;
-      state.financialSummary.month = input.value;
-      if (id === "paymentsSummaryMonth") {
-        state.payments.billingMonth = input.value;
-        state.unpaid.selectedInvoiceId = null;
-        if (state.payments.activeTab === "outstanding") await loadOutstandingInvoices(null);
-        else if (state.payments.activeTab === "paid") await loadPaidInvoices();
-        else await loadAllPayments();
-      } else {
-        await loadFinancialSummary();
-      }
-    };
-  });
+  if (payments) await refreshCredits();
+  if (!month || month !== state.financialSummary.month) return;
   try {
     const data = await api(`/api/financial-summary?month=${encodeURIComponent(month)}`);
+    if (state.financialSummary.month !== month || cards.hidden) return;
     state.financialSummary.data = data;
     renderFinancialSummary(data);
   } catch (_) {
@@ -640,7 +651,7 @@ function renderInspector(data) {
   const paidAtSessionDate = paidAtSessionPayment?.received_at || s.session_date || (s.start_at ? s.start_at.substring(0, 10) : "");
   const paidAtSessionMethod = paidAtSessionPayment?.method || "";
   const paidAtSessionReceiptAction = paidAtSessionPayment?.payment_id
-    ? `<button type="button" class="mini" id="openPaidAtSessionReceiptBtn" data-payment-id="${escapeAttr(paidAtSessionPayment.payment_id)}">Receipt</button>`
+    ? `<button type="button" class="mini" id="printVisitBtn">Print Paid Invoice</button><button type="button" class="mini" id="openPaidAtSessionReceiptBtn" data-payment-id="${escapeAttr(paidAtSessionPayment.payment_id)}">Receipt</button>`
     : "";
   const paidAtSessionSummary = s.payment_status === "paid_at_session"
     ? `<div class="payment-confirmation"><span>Paid at session${paidAtSessionPayment ? `: ${money(centString(paidAtSessionPayment.amount_cents))} on ${fmt(paidAtSessionPayment.received_at)} by ${escapeHtml(paymentMethodLabel(paidAtSessionPayment.method))}` : ""}</span>${!reviewLocked ? paidAtSessionReceiptAction : ""}</div>`
@@ -832,6 +843,7 @@ function wireInspector() {
   if ($("saveBillingBtn")) $("saveBillingBtn").onclick = saveBillingSection;
   if ($("setSelfPayBtn")) $("setSelfPayBtn").onclick = saveSelfPayBilling;
   if ($("changeSessionBtn")) $("changeSessionBtn").onclick = () => { state.editSteps.session = true; markDirty("session"); renderInspector(state.detail); };
+  if ($("printVisitBtn")) $("printVisitBtn").onclick = () => printPaidVisit($("openPaidAtSessionReceiptBtn").dataset.paymentId);
   if ($("openPaidAtSessionReceiptBtn")) $("openPaidAtSessionReceiptBtn").onclick = () => openPaymentDetail($("openPaidAtSessionReceiptBtn").dataset.paymentId);
   if ($("saveSessionBtn")) $("saveSessionBtn").onclick = saveSessionSection;
   if ($("editBillingRelationship")) $("editBillingRelationship").onclick = openBillingRelationshipSwitcher;
@@ -1498,9 +1510,17 @@ async function save(approve) {
       throw new Error("The open session changed. Reopen it in Review and try again.");
     }
     validateCancellationBillingChoice();
+    const payload = collectPayload();
+    if (approve && payload.payment_status === "paid_at_session") {
+      const excess = parseMoneyToCents(payload.amount_received) - parseMoneyToCents(payload.approved_rate);
+      if (excess > 0) {
+        if (!await confirmCredit(excess)) throw new Error("Approval cancelled. Check the amount received.");
+        payload.confirmed_credit_cents = excess;
+      }
+    }
     const updated = await api(`/api/review/candidates/${candidateId}/${approve ? "approve" : "save"}`, {
       method: "POST",
-      body: JSON.stringify(collectPayload())
+      body: JSON.stringify(payload)
     });
     state.detail = updated;
     state.editSteps = { clients: false, session: false };
@@ -1523,14 +1543,19 @@ async function save(approve) {
         } else if (staging.status === "not_required") {
           successMsg = "Session approved and paid-at-session payment confirmed. Invoice staging was not required.";
         } else if (staging.status === "warning") {
-          warningMsg = "Invoice staging warning: approval is saved, but invoice staging needs attention. Open Month Close and check Draft coverage.";
+          warningMsg = "Invoice staging warning: approval is saved, but invoice staging needs attention. Open Month End to check the missing invoice.";
         } else if (staging.status === "unavailable") {
           warningMsg = "Invoice staging warning: database busy, session will stage later.";
         } else if (staging.status === "error") {
           warningMsg = "Invoice staging warning: unexpected error occurred, session will stage later.";
         }
       }
-      showReviewSuccess(successMsg);
+      if (updated.paid_at_session_payment?.payment_id) {
+        const extra = payload.confirmed_credit_cents;
+        showReviewSuccess(extra ? `Paid visit saved. ${summaryMoney(extra)} held as credit.` : "Paid visit saved.", updated.paid_at_session_payment.payment_id);
+      } else {
+        showReviewSuccess(successMsg);
+      }
       if (warningMsg) {
         showReviewWarning(warningMsg);
       }
@@ -2108,10 +2133,10 @@ document.getElementById("calendarImportNav").onclick = (event) => {
   location.hash = "calendar-import";
   showCalendarImport();
 };
-document.getElementById("reconciliationNav").onclick = (event) => {
+document.getElementById("recoveryTool").onclick = (event) => {
   event.preventDefault();
   location.hash = "reconciliation";
-  showReconciliation();
+  showReconciliation(state.monthClose.month);
 };
 document.getElementById("monthCloseNav").onclick = (event) => {
   event.preventDefault();
@@ -2215,7 +2240,7 @@ async function loadBuildInfo() {
 function hideViews() {
   closeResponsiveSheet();
   ["reviewWorkbench","calendarImportView","reconciliationView","monthCloseView","rateCardView","clientsView","peopleView","sessionsView","invoicesView","paymentsView","reportsView","settingsView"].forEach(id => document.getElementById(id).hidden = true);
-  ["reviewNav","calendarImportNav","reconciliationNav","monthCloseNav","rateCardNav","clientsNav","peopleNav","sessionsNav","invoicesNav","reportsNav","paymentsNav","settingsNav"].forEach(id => document.getElementById(id).classList.remove("active"));
+  ["reviewNav","calendarImportNav","monthCloseNav","rateCardNav","clientsNav","peopleNav","sessionsNav","invoicesNav","reportsNav","paymentsNav","settingsNav"].forEach(id => document.getElementById(id).classList.remove("active"));
 }
 
 async function showClientsTab(personId = null) {
@@ -2315,15 +2340,27 @@ function closeReviewOverlay({ clearCandidate = false, skipDirtyCheck = false } =
   return true;
 }
 
-function showReviewSuccess(message) {
+function showReviewSuccess(message, paymentId = "") {
   const workbench = $("reviewWorkbench");
   if (!workbench) return;
   const banner = document.createElement("div");
   banner.className = "review-success-banner";
   banner.textContent = message;
   banner.setAttribute("role", "status");
+  workbench.querySelector(".paid-visit-banner")?.remove();
   workbench.prepend(banner);
-  setTimeout(() => { if (document.body.contains(banner)) banner.remove(); }, 5000);
+  if (paymentId) {
+    banner.classList.add("paid-visit-banner");
+    for (const [label, action] of [["Print Paid Invoice", () => printPaidVisit(paymentId)],
+                                   ["Print Receipt", () => printVisitReceipt(paymentId)],
+                                   ["Dismiss", () => banner.remove()]]) {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.className = "mini";
+      button.onclick = action;
+      banner.appendChild(button);
+    }
+  } else setTimeout(() => { if (document.body.contains(banner)) banner.remove(); }, 5000);
 }
 
 function showReviewWarning(message) {
@@ -2526,7 +2563,9 @@ async function openDirectInvoicePayment(invoiceId, focusReturnEl = null) {
 }
 
 async function loadOutstandingInvoices(selectedInvoiceId = state.unpaid.selectedInvoiceId) {
+  const month = state.payments.billingMonth;
   const data = await api(`/api/payments/outstanding-invoices${paymentPeriodQuery()}`);
+  if (month !== state.payments.billingMonth) return;
   updatePaymentPeriodOptions(data.service_period_options || []);
   state.unpaid.items = data.items || [];
   renderOutstandingInvoices(state.unpaid.items);
@@ -2701,13 +2740,23 @@ async function submitInvoicePayment(invoice, form) {
   };
 
   try {
+    const excess = payload.amount_cents - invoice.balance_cents;
+    if (excess > 0) {
+      if (!await confirmCredit(excess)) {
+        state.unpaid.submitting = false;
+        submitBtn.disabled = cancelBtn.disabled = closeBtn.disabled = false;
+        return;
+      }
+      payload.confirmed_credit_cents = excess;
+    }
     await api(`/api/invoices/${invoice.invoice_id}/payments`, {
       method: "POST",
       body: JSON.stringify(payload)
     });
     closePaymentOverlay();
     await loadOutstandingInvoices(null);
-    showUnpaidSuccess("Payment recorded successfully.");
+    if (excess > 0) showUnpaidSuccess(`Payment recorded. ${summaryMoney(excess)} saved as credit.`);
+    else showUnpaidSuccess("Payment recorded successfully.");
   } catch (err) {
     state.unpaid.submitting = false;
     submitBtn.disabled = false;
@@ -3122,6 +3171,9 @@ async function showInvoices() {
   $("pageTitle").textContent = "Invoices";
   $("pageSubtitle").textContent = "Preview, finalize, and preserve invoice history";
   document.title = "Jordana Billing - Invoices";
+  const lib = state.invoiceLibrary;
+  if (!lib.loaded) lib.billingMonth = state.financialSummary.month || currentLocalMonth();
+  periodOptions($("invoiceDraftMonthFilter"), lib.billingMonth, lib.servicePeriodOptions, true);
   await loadInvoices();
 }
 
@@ -3136,34 +3188,42 @@ async function showReports() {
   await loadReports();
 }
 
-function defaultReconciliationMonth() {
-  return new Date().toISOString().slice(0, 7);
-}
-
-async function showReconciliation() {
+async function showReconciliation(month = state.monthClose.month || currentLocalMonth()) {
   hideViews();
   $("reconciliationView").hidden = false;
-  $("reconciliationNav").classList.add("active");
-  $("pageTitle").textContent = "Reconciliation";
-  $("pageSubtitle").textContent = "Recover eligible raw calendar rows safely";
-  document.title = "Jordana Billing - Reconciliation";
-  if (!$("reconciliationMonth").value) $("reconciliationMonth").value = defaultReconciliationMonth();
+  $("monthCloseNav").classList.add("active");
+  $("pageTitle").textContent = "Calendar recovery";
+  $("pageSubtitle").textContent = "Advanced tools";
+  document.title = "Jordana Billing - Calendar recovery";
   wireReconciliationControls();
+  const input = $("reconciliationMonth");
+  input.onchange();
+  $("backToMonthEnd").onclick = () => {
+    state.monthClose.month = input.value;
+    $("monthCloseNav").click();
+  };
+  await calendarMonths(input, month);
 }
 
 async function showMonthClose() {
   hideViews();
   $("monthCloseView").hidden = false;
   $("monthCloseNav").classList.add("active");
-  $("pageTitle").textContent = "Month Close";
-  $("pageSubtitle").textContent = "Verify the calendar-to-payment chain for one service month";
-  document.title = "Jordana Billing - Month Close";
-  if (!state.monthClose.month) state.monthClose.month = currentLocalMonth();
-  $("monthCloseMonth").value = state.monthClose.month;
-  $("monthCloseMonth").onchange = () => {
-    if ($("monthCloseMonth").value) state.monthClose.month = $("monthCloseMonth").value;
-  };
+  $("pageTitle").textContent = "Month End";
+  $("pageSubtitle").textContent = "Review anything that needs your attention";
+  document.title = "Jordana Billing - Month End";
+  const input = $("monthCloseMonth");
+  await calendarMonths(input, state.monthClose.month || state.financialSummary.month || currentLocalMonth());
+  input.onchange = runMonthClose;
   $("runMonthCloseBtn").onclick = runMonthClose;
+  $("compareMonthEnd").onclick = async () => {
+    history.pushState({}, "", "/reports");
+    await showReports();
+    const select = $("monthlyCalendarMonth");
+    select.value = input.value;
+    select.dispatchEvent(new Event("change"));
+    $("monthlyCalendarReview").scrollIntoView();
+  };
   await runMonthClose();
 }
 
@@ -3173,38 +3233,53 @@ async function runMonthClose() {
   state.monthClose.month = month;
   state.monthClose.running = true;
   $("runMonthCloseBtn").disabled = true;
+  $("monthCloseMonth").disabled = true;
+  $("monthCloseChecks").replaceChildren();
+  document.querySelector(".month-close-money").hidden = true;
   $("monthCloseStatus").className = "month-close-status in-progress";
   $("monthCloseStatus").textContent = "Checking preserved calendar evidence, sessions, invoices, payments, and receipts…";
   try {
     const data = await api(`/api/month-close?month=${encodeURIComponent(month)}`);
     state.monthClose.data = data;
     renderMonthClose(data);
+    document.querySelector(".month-close-money").hidden = false;
   } catch (error) {
     $("monthCloseStatus").className = "month-close-status action-needed";
-    $("monthCloseStatus").textContent = sanitizeUiErrorMessage(error.message, "Month Close could not run.");
+    $("monthCloseStatus").textContent = sanitizeUiErrorMessage(error.message, "Month End could not run.");
   } finally {
     state.monthClose.running = false;
+    $("monthCloseMonth").disabled = false;
     $("runMonthCloseBtn").disabled = false;
   }
 }
 
-function monthCloseStatusLabel(status) {
-  return ({passed: "Passed", action_needed: "Action needed", informational: "Information", in_progress: "In progress"}[status] || status);
-}
-
-function monthCloseItemText(item) {
-  if (item.sessions) return `${item.date || ""} ${item.start_at || ""} — ${item.sessions.length} possible duplicates`;
-  if (item.receipt_number) return `${item.receipt_number} — expected ${item.expected_month}`;
-  if (item.run_id) return `${item.started_at || item.completed_at || "Capture run"} — past ${item.past || "matched"}, future ${item.future || "matched"}`;
-  return `${item.session_date || item.start_at || ""}${item.title ? ` — ${item.title}` : ""}${item.reason ? ` — ${item.reason}` : ""}` || "Review item";
-}
-
-function openMonthCloseAction(action) {
-  if (action === "calendar_import") { location.hash = "calendar-import"; showCalendarImport(); }
-  else if (action === "reconciliation") { location.hash = "reconciliation"; showReconciliation(); }
-  else if (action === "review") { history.pushState({}, "", "/review"); showReviewWorkbench(); loadList(); }
-  else if (action === "invoices") { history.pushState({}, "", "/invoices"); showInvoices(); }
-  else if (action === "payments") { history.pushState({}, "", "/payments"); showPayments(); }
+async function openMonthTask(action, item) {
+  const month = state.monthClose.month;
+  if (action === "capture_integrity") return $("calendarImportNav").click();
+  if (action === "raw_to_session") return $("recoveryTool").click();
+  if (item.payment_id) return openPaymentDetail(item.payment_id);
+  if (item.invoice_id) {
+    history.pushState({}, "", "/invoices");
+    state.financialSummary.month = month;
+    state.invoiceLibrary.billingMonth = month;
+    state.invoiceLibrary.offset = 0;
+    $("invoiceStatusFilter").value = "";
+    await showInvoices();
+    return openInvoice(item.invoice_id);
+  }
+  if (action === "invoice_staging" && item.reason === "Not staged on an active invoice") {
+    const result = await api("/api/invoices/stage", {method:"POST", body:JSON.stringify({session_ids:[item.session_id]})});
+    await runMonthClose();
+    if (result.errors?.length || result.sessions_skipped?.length) {
+      alert("The session still needs review. Check Bill To, the approved charge and any linked payment.");
+    }
+    return;
+  }
+  if (item.candidate_id) {
+    history.pushState({}, "", "/review");
+    return openSessionRowInReview(item.candidate_id);
+  }
+  return $("recoveryTool").click();
 }
 
 function renderMonthClose(data) {
@@ -3213,17 +3288,70 @@ function renderMonthClose(data) {
   $("monthCloseInvoiced").textContent = summaryMoney(summary.total_invoiced_cents);
   $("monthClosePayments").textContent = summaryMoney(summary.payments_applied_cents);
   $("monthCloseOutstanding").textContent = summaryMoney(summary.outstanding_cents);
-  const statusText = data.status === "ready" ? "Ready to close" : data.status === "in_progress" ? "Month still in progress" : `${data.blocker_count} check(s) need attention`;
+  $("monthCloseCredits").textContent = summaryMoney(summary.available_credit_cents);
+  const explanations = {
+    capture_integrity: ["Calendar sync", "The calendar sync finished after month end."],
+    raw_to_session: ["Missing appointments", "Each captured appointment has a calendar record in the app."],
+    duplicates: ["Possible duplicates", "No visits with the same time and payer were found."],
+    review: ["Visits awaiting review", "All past visits have been reviewed."],
+    invoice_staging: ["Visits missing an invoice", "Each approved billable visit is on a draft or final invoice."],
+    invoice_coverage: ["Invoices to finish", "No drafts or double billing found for eligible visits."],
+    receipts: ["Receipts filed in another month", "The receipts checked are filed under the correct month."],
+    payments: ["Payments", "Outstanding balances are shown for follow-up. They do not prevent you from finishing the month."],
+  };
+  const tasks = [];
+  const passed = [];
+  const waiting = [];
+  function task(id, item, title, note, label) {
+    tasks.push({id, item, title, note, label});
+  }
+  for (const check of data.checks) {
+    const [name, description] = explanations[check.id];
+    if (check.status === "passed" || check.status === "informational") {
+      passed.push(`<p><strong>${fmt(name)}</strong> · ${fmt(description)}</p>`);
+      continue;
+    }
+    if (check.status === "in_progress") {
+      waiting.push(data.month >= currentLocalMonth() ? "The month is still open. Run Calendar Sync on your phone after month end." : "Waiting for the last calendar sync. Run the Shortcut on your phone, then sync here.");
+      continue;
+    }
+    if (check.id === "capture_integrity") {
+      task(check.id, {}, "Check the calendar sync", check.count ? "Some appointments may not have come through. Sync again and check this month." : "There is no complete sync on record just after month end. Compare with your iPhone calendar if the month has already passed.", "Open Calendar Import");
+    }
+    for (const item of check.items || []) {
+      const date = item.session_date || item.start_at?.slice(0,10) || "";
+      const who = [date, item.title].filter(Boolean).join(" · ");
+      if (check.id === "review") task(check.id, item, "Review this appointment", who, "Review visit");
+      if (check.id === "raw_to_session") task(check.id, item, "Calendar appointment missing from the app", who, "Check calendar");
+      if (check.id === "duplicates") task(check.id, item, "These visits may be duplicates", item.sessions.map(s => s.title || s.date).join(" / "), "Compare");
+      if (check.id === "invoice_staging") task(check.id, item, item.reason === "Not staged on an active invoice" ? "Approved visit missing from invoices" : "Choose an active Bill To for this visit", who, item.reason === "Not staged on an active invoice" ? "Add to draft" : "Check Bill To");
+      if (check.id === "invoice_coverage") task(check.id, item, item.invoice_count ? "This visit appears on multiple invoices" : "Review and finalize this draft", item.billing_name || who, "Open invoice");
+      if (check.id === "receipts") task(check.id, item, "Check where this receipt was filed", `${item.receipt_number} · Expected ${monthLabelFromYearMonth(item.expected_month)}`, "View receipt");
+    }
+  }
+  const headline = tasks.length ? `${tasks.length} ${tasks.length === 1 ? "item needs" : "items need"} your attention` :
+    waiting.length ? "Waiting for calendar sync" : "All checks passed";
   $("monthCloseStatus").className = `month-close-status ${data.status.replaceAll("_", "-")}`;
-  $("monthCloseStatus").innerHTML = `<strong>${fmt(statusText)}</strong><span>Checked ${fmtDateTime(data.checked_at)}. ${fmt(data.note)}</span>`;
-  $("monthCloseChecks").innerHTML = (data.checks || []).map(check => `
-    <section class="month-close-check ${String(check.status).replaceAll("_", "-")}">
-      <div class="month-close-check-heading"><div><span class="month-close-badge">${fmt(monthCloseStatusLabel(check.status))}</span><h3>${fmt(check.label)}</h3></div>${check.action ? `<button type="button" data-month-close-action="${escapeHtml(check.action)}">Review</button>` : ""}</div>
-      <p>${fmt(check.summary)}</p>
-      ${(check.items || []).length ? `<details><summary>Show ${check.items.length} item(s)</summary><ul>${check.items.map(item => `<li>${fmt(monthCloseItemText(item))}</li>`).join("")}</ul></details>` : ""}
-    </section>`).join("");
-  document.querySelectorAll("[data-month-close-action]").forEach(button => {
-    button.onclick = () => openMonthCloseAction(button.dataset.monthCloseAction);
+  $("monthCloseStatus").innerHTML = `<strong>${fmt(headline)}</strong><span>${fmt(monthLabelFromYearMonth(data.month))} · Checked ${fmtDateTime(data.checked_at)}</span>${waiting.map(note => `<span>${fmt(note)}</span>`).join("")}`;
+  $("monthCloseChecks").innerHTML = tasks.map(({item,title,note,label}, index) => `
+    <section class="month-close-check action-needed">
+      <div class="month-close-check-heading"><section><h3>${fmt(title)}</h3><p>${fmt(note)}</p></section>
+      <button type="button" data-task="${index}">${fmt(label)}</button></div>
+      ${item.sessions ? `<div class="month-comparison" hidden>${item.sessions.map((s,j) => `<div>${fmtDateTime(s.start_at)} · ${fmt(s.title)} · ${fmt(s.review_status)} <button data-task="${index}" data-visit="${j}">View visit</button></div>`).join("")}</div>` : ""}
+    </section>`).join("") + `<details class="month-close-check passed"><summary>What we checked</summary>${passed.join("")}</details>`;
+  $("monthCloseChecks").querySelectorAll("[data-task]").forEach(button => {
+    button.onclick = async () => {
+      const {id,item} = tasks[Number(button.dataset.task)];
+      if (item.sessions && button.dataset.visit === undefined) {
+        const comparison = button.closest("section.month-close-check").querySelector(".month-comparison");
+        comparison.hidden = !comparison.hidden;
+        return;
+      }
+      button.disabled = true;
+      try { await openMonthTask(id, item.sessions ? item.sessions[Number(button.dataset.visit)] : item); }
+      catch (err) { alert(sanitizeUiErrorMessage(err.message, "Please check this month again.")); }
+      finally { button.disabled = false; }
+    };
   });
 }
 
@@ -3237,6 +3365,7 @@ function wireReconciliationControls() {
   monthInput.onchange = () => {
     state.reconciliation.dryRunResult = null;
     state.reconciliation.reviewedMonth = "";
+    $("reconciliationResults").replaceChildren();
     applyBtn.disabled = true;
     setReconciliationMessage("");
   };
@@ -3259,6 +3388,7 @@ function setReconciliationError(message) {
 function setReconciliationPending(isPending) {
   const dryRunBtn = $("reconciliationDryRunBtn");
   const applyBtn = $("reconciliationApplyBtn");
+  $("reconciliationMonth").disabled = isPending;
   if (dryRunBtn) {
     dryRunBtn.disabled = isPending;
     dryRunBtn.textContent = isPending ? "Running..." : "Dry Run";
@@ -3387,6 +3517,92 @@ function renderApprovedReviewBucketRow(row) {
   return `<div class="reconciliation-row"><strong>${fmt(row.start_at || row.date)}</strong><span>${fmt(row.participants || row.title || "Approved session")}</span><small>${fmt(row.reason || "Calendar source changed; manual review required.")}</small></div>`;
 }
 
+function confirmBillingAction(title, message, action) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "credit-dialog";
+  dialog.innerHTML = `<form method="dialog"><h3>${fmt(title)}</h3><p>${fmt(message)}</p>
+    <div class="actions"><button value="cancel" autofocus>Cancel</button><button class="save" value="yes">${fmt(action)}</button></div></form>`;
+  document.body.appendChild(dialog);
+  return new Promise(resolve => {
+    dialog.onclose = () => { dialog.remove(); resolve(dialog.returnValue === "yes"); };
+    dialog.showModal();
+  });
+}
+
+function confirmCredit(cents) {
+  return confirmBillingAction("Keep the extra payment?", `The amount received is ${summaryMoney(cents)} more than the charge. Save the difference for this Bill To and apply it to their next invoice?`, "Keep as credit");
+}
+
+async function refreshCredits() {
+  const {items} = await api("/api/credits");
+  $("payerCredits").hidden = !items.length;
+  $("creditSummary").textContent = `Available credit · ${summaryMoney(items.reduce((total, row) => total + row.available_cents, 0))} across all months`;
+  $("creditList").innerHTML = items.map(row => `<div class="credit-item"><strong>${fmt(row.billing_name)}</strong><span>${fmt(row.received_at)} · ${summaryMoney(row.available_cents)}</span><button data-credit="${escapeAttr(row.payment_id)}">View payment</button></div>`).join("");
+  $("creditList").querySelectorAll("button").forEach(btn => btn.onclick = () => openPaymentDetail(btn.dataset.credit));
+}
+
+$("addCreditBtn").onclick = async () => {
+  const parties = await api("/api/credit-payers");
+  const form = $("creditForm");
+  form.reset();
+  form.dataset.request = crypto.randomUUID();
+  form.elements.payment_date.value = easternToday();
+  const choices = form.elements.billing_party_id;
+  choices.replaceChildren(new Option("Select Bill To", ""));
+  for (const p of parties.filter(p => p.active !== 0)) {
+    choices.add(new Option([p.billing_name,p.billing_email || p.billing_phone].filter(Boolean).join(" · "), p.billing_party_id));
+  }
+  $("creditError").textContent = "";
+  $("creditDialog").showModal();
+};
+$("cancelCredit").onclick = () => $("creditDialog").close();
+$("creditForm").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const payload = Object.fromEntries(new FormData(form));
+  payload.amount_cents = parseMoneyToCents(payload.amount);
+  payload.request_id = form.dataset.request;
+  const btn = form.querySelector('[type="submit"]');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    await api("/api/credits", {method:"POST", body:JSON.stringify(payload)});
+    $("creditDialog").close();
+    $("payerCredits").open = true;
+    await showPayments();
+    showUnpaidSuccess("Credit saved.");
+  } catch (err) { $("creditError").textContent = sanitizeUiErrorMessage(err.message, "Credit could not be recorded."); }
+  finally { btn.disabled = false; }
+};
+
+async function printVisitReceipt(paymentId) {
+  if (!await confirmBillingAction("Print receipt", "Open the receipt for this payment? If no receipt exists, this creates and saves one.", "Open receipt")) return;
+  const target = window.open("about:blank", "_blank");
+  const path = `/api/payments/${encodeURIComponent(paymentId)}`;
+  try {
+    await api(`${path}/receipt`, {method:"POST", body:"{}"});
+    if (target) target.location = `${path}/receipt-pdf`;
+    else await openPaymentDetail(paymentId);
+  } catch (err) {
+    target?.close();
+    await openPaymentDetail(paymentId);
+    alert(sanitizeUiErrorMessage(err.message, "Review the receipt details and filing location first."));
+  }
+}
+
+async function printPaidVisit(paymentId) {
+  if (!await confirmBillingAction("Print paid invoice", "Finalize just this paid visit and open the PDF for printing? Other visits will stay on the draft. If this visit is already invoiced, the original invoice will open.", "Open paid invoice")) return;
+  const target = window.open("about:blank", "_blank");
+  try {
+    const result = await api(`/api/payments/${encodeURIComponent(paymentId)}/paid-invoice`, {method:"POST",body:JSON.stringify({confirmed:true})});
+    openFinalInvoicePdf(result.invoice, target);
+    if (!$("paymentsView").hidden && state.payments.activeTab === "paid") await loadPaidInvoices();
+  } catch (err) {
+    target?.close();
+    alert(sanitizeUiErrorMessage(err.message, "Check the draft in Invoices. Confirm the billing details and filing location."));
+  }
+}
+
 async function showPayments() {
   hideViews();
   $("paymentsView").hidden = false;
@@ -3412,11 +3628,12 @@ function setupPaymentsTabs() {
       switchPaymentsTab(tab.dataset.paymentsTab);
     };
   });
-  const periodFilter = $("paymentsPeriodFilter");
+  const periodFilter = $("paymentsSummaryMonth");
   if (periodFilter) {
     periodFilter.value = state.payments.billingMonth || "";
     periodFilter.onchange = () => {
       state.payments.billingMonth = periodFilter.value;
+      closePaymentWorkspace();
       state.unpaid.selectedInvoiceId = null;
       if (state.payments.activeTab === "outstanding") loadOutstandingInvoices(null);
       else if (state.payments.activeTab === "paid") loadPaidInvoices();
@@ -3439,7 +3656,9 @@ function switchPaymentsTab(tabName) {
 }
 
 async function loadPaidInvoices() {
+  const month = state.payments.billingMonth;
   const data = await api(`/api/payments/paid-invoices${paymentPeriodQuery()}`);
+  if (month !== state.payments.billingMonth) return;
   updatePaymentPeriodOptions(data.service_period_options || []);
   state.payments.paidItems = data.items || [];
   renderPaidInvoices(state.payments.paidItems);
@@ -3458,11 +3677,15 @@ function renderPaidInvoices(items) {
         <td>${escapeHtml(paymentMethodLabel(item.payment_method))}</td>
         <td><span class="status-pill paid">Paid</span></td>
         <td>${item.row_type === "paid_at_session"
-          ? `<button class="mini" data-open-payment="${escapeAttr(item.payment_id)}">Open</button>`
-          : `<button class="mini" data-open-paid-invoice="${escapeAttr(item.invoice_id)}">Open</button>`}</td>
+          ? `<button class="mini" data-print-visit="${escapeAttr(item.payment_id)}">Print Paid Invoice</button> <button class="mini" data-print-receipt="${escapeAttr(item.payment_id)}">Print Receipt</button> <button class="mini" data-open-payment="${escapeAttr(item.payment_id)}">Open</button>`
+          : `<button class="mini" data-print-issued="${escapeAttr(item.invoice_id)}">Print Invoice</button> <button class="mini" data-open-paid-invoice="${escapeAttr(item.invoice_id)}">Open</button>`}</td>
       </tr>
     `).join("")
     : '<tr class="empty-row"><td colspan="7">No paid invoices.</td></tr>';
+  tbody.querySelectorAll("[data-print-receipt]").forEach(btn => btn.onclick = () => printVisitReceipt(btn.dataset.printReceipt));
+  tbody.querySelectorAll("[data-print-visit]").forEach(btn => btn.onclick = () => printPaidVisit(btn.dataset.printVisit));
+  tbody.querySelectorAll("[data-print-issued]").forEach(btn => btn.onclick = () =>
+    window.open(`/api/invoices/${encodeURIComponent(btn.dataset.printIssued)}/final-pdf`, "_blank"));
   document.querySelectorAll("#paidRows [data-open-paid-invoice]").forEach(btn => {
     btn.onclick = () => openPaidInvoice(btn.dataset.openPaidInvoice);
   });
@@ -3532,7 +3755,9 @@ async function openPaidInvoice(invoiceId) {
 }
 
 async function loadAllPayments() {
+  const month = state.payments.billingMonth;
   const data = await api(`/api/payments${paymentPeriodQuery()}`);
+  if (month !== state.payments.billingMonth) return;
   updatePaymentPeriodOptions(data.service_period_options || []);
   state.payments.allPaymentsItems = data.items || [];
   renderAllPayments(state.payments.allPaymentsItems);
@@ -3574,12 +3799,7 @@ function paymentPeriodQuery() {
 
 function updatePaymentPeriodOptions(options) {
   state.payments.servicePeriodOptions = options;
-  const select = $("paymentsPeriodFilter");
-  if (!select) return;
-  const current = state.payments.billingMonth || "";
-  select.innerHTML = `<option value="">All</option>${options.map(option => `<option value="${escapeAttr(option.value)}">${escapeHtml(option.label)}</option>`).join("")}`;
-  select.value = options.some(option => option.value === current) ? current : "";
-  if (select.value !== current) state.payments.billingMonth = "";
+  periodOptions($("paymentsSummaryMonth"), state.payments.billingMonth, options, true);
 }
 
 async function openPaymentDetail(paymentId) {
@@ -3597,9 +3817,9 @@ async function openPaymentDetail(paymentId) {
     ? `<button type="button" id="openReceiptBtn">Open Receipt</button><button type="button" id="showReceiptInFinderBtn">Show in Finder</button>`
     : correctedReceipts.length
       ? `<span class="help">The original invoice is preserved. Open the corrected receipt below.</span>`
-    : data.status === "posted"
+    : data.status === "posted" && activeAllocs.length
       ? `<button type="button" id="previewReceiptBtn">Preview Receipt</button><button type="button" id="createReceiptBtn" class="save">Create Receipt</button>`
-      : `<span class="help">Receipts are available for posted payments only.</span>`;
+      : `<span class="help">A receipt is available once a posted payment has been applied to a visit.</span>`;
   const correctedReceiptRows = correctedReceipts.map(item => `
     <tr><td>${fmt(item.receipt_number)}</td><td>${fmt(item.created_at)}</td>
     <td class="service-cell">${fmt(item.previous_description_snapshot)}</td><td class="service-cell">${fmt(item.corrected_description_snapshot)}</td><td>${fmt(item.reason)}</td>
@@ -3644,7 +3864,7 @@ async function openPaymentDetail(paymentId) {
     </div>
     <div class="payment-detail-section">
       <h3>Receipt</h3>
-      <div class="payment-receipt-actions">${receiptActions}</div>
+      <div class="payment-receipt-actions">${data.source_type === "paid_at_session_backfill" && data.status === "posted" && activeAllocs.length ? '<button id="printVisitDetail">Print Paid Invoice</button>' : ""}${receiptActions}</div>
       ${data.status === "posted" && activeAllocs.some(a => a.invoice_info)
         ? `<p class="help">A corrected receipt changes the displayed session type only. The finalized invoice, payment, and original receipt stay unchanged.</p><button type="button" id="correctReceiptBtn" class="secondary">Correct Session Type on Receipt</button>`
         : ""}
@@ -3666,12 +3886,13 @@ async function openPaymentDetail(paymentId) {
         <tbody>${historyRows}</tbody>
       </table>
     </div>
-    ${hasUnapplied ? `
+    ${data.available_credit_cents ? `<p class="credit-note">${summaryMoney(data.available_credit_cents)} in credit available for this Bill To. The next invoice will use it unless you choose to hold it.</p>` : ""}
+    ${hasUnapplied && data.invoice_choices?.length ? `
       <div class="payment-detail-section">
         <h3>Apply Available Funds</h3>
         <form id="applyFundsForm" class="payment-detail-action-form">
-          <label class="field">Invoice ID<input id="applyFundsInvoiceId" placeholder="Invoice UUID" required /></label>
-          <label class="field">Amount (cents)<input id="applyFundsAmount" type="number" min="1" max="${data.unapplied_cents}" placeholder="e.g. 5000" required /></label>
+          <label class="field">Outstanding invoice<select id="applyFundsInvoiceId" required><option value="">Select an invoice</option>${data.invoice_choices.map(i => `<option value="${escapeAttr(i.invoice_id)}">${fmt(i.period)} · ${fmt(i.invoice_number)} · ${summaryMoney(i.balance_cents)} due</option>`).join("")}</select></label>
+          <label class="field">Amount ($)<input id="applyFundsAmount" type="number" step="0.01" min="0.01" max="${centString(data.unapplied_cents)}" required /></label>
           <button type="submit" class="save">Apply Funds</button>
         </form>
       </div>
@@ -3691,6 +3912,7 @@ async function openPaymentDetail(paymentId) {
   overlay.hidden = false;
   $("paymentDetailOverlayClose").onclick = closePaymentDetailOverlay;
 
+  if ($("printVisitDetail")) $("printVisitDetail").onclick = () => printPaidVisit(paymentId);
   if ($("openReceiptBtn")) $("openReceiptBtn").onclick = () => { window.open(`/api/payments/${encodeURIComponent(paymentId)}/receipt-pdf`, "_blank"); };
   if ($("showReceiptInFinderBtn")) $("showReceiptInFinderBtn").onclick = async () => {
     try {
@@ -3755,19 +3977,27 @@ async function openPaymentDetail(paymentId) {
 
   const applyForm = $("applyFundsForm");
   if (applyForm) {
+    const requestId = crypto.randomUUID();
+    const submit = applyForm.querySelector('[type="submit"]');
+    $("applyFundsInvoiceId").onchange = event => {
+      const selected = data.invoice_choices.find(i => i.invoice_id === event.target.value);
+      $("applyFundsAmount").value = selected ? centString(Math.min(selected.balance_cents, data.unapplied_cents)) : "";
+    };
     applyForm.onsubmit = async (e) => {
       e.preventDefault();
       const invoiceId = $("applyFundsInvoiceId").value.trim();
-      const amount = parseInt($("applyFundsAmount").value, 10);
-      if (!invoiceId || !amount || amount <= 0) return;
+      const amount = parseMoneyToCents($("applyFundsAmount").value);
+      if (submit.disabled || !invoiceId || !amount || amount <= 0) return;
+      submit.disabled = true;
       try {
         await api(`/api/payments/${encodeURIComponent(paymentId)}/apply-funds`, {
           method: "POST",
-          body: JSON.stringify({ invoice_id: invoiceId, amount_cents: amount }),
+          body: JSON.stringify({ invoice_id: invoiceId, amount_cents: amount, idempotency_key: requestId }),
         });
         await openPaymentDetail(paymentId);
         await loadAllPayments();
       } catch (err) {
+        submit.disabled = false;
         alert(err.message || "Apply funds failed.");
       }
     };
@@ -4352,6 +4582,7 @@ async function loadInvoices() {
   lib.sortDir = "asc";
   const qs = _buildInvoiceQueryParams();
   const result = await api(`/api/invoices?${qs}`);
+  if (qs !== _buildInvoiceQueryParams()) return;
   lib.items = result.items || [];
   lib.total = result.total || 0;
   lib.draftMonthTotals = result.draft_month_totals || [];
@@ -4484,10 +4715,7 @@ function renderInvoiceMonthOptions() {
   if (!select) return;
   const current = state.invoiceLibrary.billingMonth || select.value || "";
   const options = state.invoiceLibrary.servicePeriodOptions || (state.invoiceLibrary.billingMonthOptions || []).map(month => ({value: month, label: formatBillingMonth(month)}));
-  select.innerHTML = `<option value="">All</option>` + options.map(option =>
-    `<option value="${escapeAttr(option.value)}">${escapeHtml(option.label || formatBillingMonth(option.value))}</option>`
-  ).join("");
-  select.value = options.some(option => option.value === current) ? current : "";
+  periodOptions(select, current, options, true);
 }
 
 function renderDraftMonthTotals() {
@@ -4513,13 +4741,16 @@ function formatBillingMonth(value) {
 
 async function startInvoiceBuilder() {
   const parties = await api("/api/billing-parties?q=");
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = `${today.slice(0,7)}-01`;
+  const selected = state.invoiceLibrary.billingMonth || currentLocalMonth();
+  const monthStart = `${selected}-01`;
+  const monthEnd = value => new Date(Date.UTC(Number(value.slice(0,4)), Number(value.slice(5)), 0)).toISOString().slice(0,10);
+  const today = monthEnd(selected);
   $("invoiceWorkspace").innerHTML = `<div class="invoice-builder">
     <button type="button" class="side-panel-close" id="closeInvoicePanel">Close</button>
     <div><h3>Create Invoice Draft</h3><div class="help">Only approved, invoice-eligible sessions can be selected.</div></div>
     <div class="field-grid">
       <label class="field wide">Bill to<select id="draftBillTo"><option value="">Select bill-to party</option>${parties.map(p => `<option value="${escapeAttr(p.billing_party_id)}">${fmt(p.billing_name)}</option>`).join("")}</select></label>
+      <label class="field wide">Service Period<select id="draftServiceMonth"></select></label>
       <label class="field">Period start<input id="draftPeriodStart" type="date" value="${monthStart}"></label>
       <label class="field">Period end<input id="draftPeriodEnd" type="date" value="${today}"></label>
       <div class="field"><span class="field-label">Invoice date</span><span class="help">Assigned when finalized.</span></div>
@@ -4531,6 +4762,13 @@ async function startInvoiceBuilder() {
   $("closeInvoicePanel").onclick = closeInvoiceWorkspace;
   activateResponsiveSheet("invoiceWorkspace", closeInvoiceWorkspace);
   revealInlineInvoiceWorkspace();
+  await calendarMonths($("draftServiceMonth"), selected);
+  $("draftServiceMonth").onchange = () => {
+    const value = $("draftServiceMonth").value;
+    $("draftPeriodStart").value = `${value}-01`;
+    $("draftPeriodEnd").value = monthEnd(value);
+    loadEligibleInvoiceSessions();
+  };
   ["draftBillTo","draftPeriodStart","draftPeriodEnd"].forEach(id => $(id).onchange = loadEligibleInvoiceSessions);
   $("draftBillTo").onchange = () => {
     const pid = $("draftBillTo").value;
@@ -4722,17 +4960,19 @@ function buildPreviewSummaryHtml(render, data, invoice) {
     const rows = [];
     rows.push(["Current Charges", fmt(summary.current_invoice_total_display)]);
     if (hasPayments) {
-      rows.push(["Payments Applied", `-${fmt(summary.current_invoice_paid_display)}`]);
+      if (summary.current_invoice_paid_cents > (summary.credit_applied_cents || 0)) rows.push(["Payments Applied", `-${fmt(summary.direct_payment_display || summary.current_invoice_paid_display)}`]);
+      if (summary.credit_applied_cents) rows.push(["Previous Credit Applied", `-${fmt(summary.credit_applied_display)}`]);
       rows.push(["Current Invoice Balance", fmt(summary.current_invoice_balance_display)]);
     }
     if (hasPrior) {
       rows.push(["Prior Unpaid Balance", fmt(summary.prior_unpaid_balance_display)]);
     }
 
+    if (summary.available_credit_cents) rows.push(["Credit Held for Future Visits", fmt(summary.available_credit_display)]);
     let rowsHtml = rows.map(([label, amount]) =>
       `<tr><td colspan="4" style="text-align:right;border-bottom:0.3pt solid #D9E2EC;">${fmt(label)}</td><td style="text-align:right;border-bottom:0.3pt solid #D9E2EC;">${amount}</td></tr>`
     ).join("");
-    rowsHtml += `<tr style="border-top:1px solid #102a43;border-bottom:none;"><td colspan="4" style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">TOTAL AMOUNT DUE</td><td style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${fmt(summary.total_amount_due_display)}</td></tr>`;
+    rowsHtml += `<tr style="border-top:1px solid #102a43;border-bottom:none;"><td colspan="4" style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${render.suppress_payment_instructions ? "PAID IN FULL" : "TOTAL AMOUNT DUE"}</td><td style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${fmt(summary.total_amount_due_display)}</td></tr>`;
 
     let noteHtml = "";
     const priorList = summary.prior_invoices || [];
@@ -4781,6 +5021,7 @@ function renderFinalizationPreview(preview, insuranceState, cancellationPolicyIn
     <div class="help">Review the invoice below carefully. It uses the same canonical invoice model as the exact PDF and finalization. If the saved draft changes after this preview, finalization will be rejected.</div>
     ${readinessHtml}
     ${duplicateWarningsHtml}
+    ${i.available_credit_cents && i.balance_cents ? `<label class="checkbox-field credit-note"><input id="useCredit" type="checkbox" ${i.apply_credit ? "checked" : ""}> Apply ${summaryMoney(Math.min(i.available_credit_cents, i.balance_cents))} of the ${summaryMoney(i.available_credit_cents)} available credit. Uncheck to hold for later.</label>` : ""}
     <div id="finalizeError" class="reports-error" style="display:none;"></div>
     <div class="relationship-summary ${filingName ? "success" : ""}"><strong>File invoice under</strong><div>${fmt(filingName || "Selection required")}</div></div>
     <div class="insurance-coding-section" style="margin:12px 0;padding:10px;border:1px solid #D9E2EC;border-radius:4px;">
@@ -4833,6 +5074,7 @@ function renderFinalizationPreview(preview, insuranceState, cancellationPolicyIn
     return {
       insurance_coding_included: insCheckbox ? insCheckbox.checked : false,
       insurance_diagnosis_code: insDiagnosisInput ? insDiagnosisInput.value.trim() : "",
+      apply_credit: $("useCredit")?.checked ?? true,
       cancellation_policy_included: cancellationPolicyCheckbox ? cancellationPolicyCheckbox.checked : false,
     };
   }
@@ -4877,7 +5119,11 @@ function renderFinalizationPreview(preview, insuranceState, cancellationPolicyIn
       throw err;
     }
   }
+  if ($("useCredit")) $("useCredit").onchange = () => repreviewBtn.click();
   if (repreviewBtn) repreviewBtn.onclick = async () => {
+    finalizeBtn.disabled = true;
+    repreviewBtn.disabled = true;
+    if ($("useCredit")) $("useCredit").disabled = true;
     try {
       const repreview = await api(`/api/invoices/${i.invoice_id}/preview-finalize`, {method:"POST", body:JSON.stringify(collectInsurancePayload())});
       const payload = collectInsurancePayload();
@@ -4887,6 +5133,8 @@ function renderFinalizationPreview(preview, insuranceState, cancellationPolicyIn
         payload.cancellation_policy_included,
       );
     } catch (err) {
+      repreviewBtn.disabled = false;
+      if ($("useCredit")) $("useCredit").disabled = false;
       errorDiv.textContent = err.message || "Failed to update preview.";
       errorDiv.style.display = "block";
     }
@@ -4909,7 +5157,7 @@ function renderFinalizationPreview(preview, insuranceState, cancellationPolicyIn
     const finalPdfWindow = window.open("about:blank", "_blank");
     try {
       const ins = collectInsurancePayload();
-      const final = await api(`/api/invoices/${i.invoice_id}/finalize`, {method:"POST", body:JSON.stringify({confirmed:true, expected_revision:revision, insurance_coding_included:ins.insurance_coding_included, insurance_diagnosis_code:ins.insurance_diagnosis_code, cancellation_policy_included:ins.cancellation_policy_included})});
+      const final = await api(`/api/invoices/${i.invoice_id}/finalize`, {method:"POST", body:JSON.stringify({confirmed:true, expected_revision:revision, apply_credit:ins.apply_credit, expected_credit_cents:i.proposed_credit_cents, insurance_coding_included:ins.insurance_coding_included, insurance_diagnosis_code:ins.insurance_diagnosis_code, cancellation_policy_included:ins.cancellation_policy_included})});
       state.finalizeInProgress = false;
       state.invoice = final;
       finalizeBtn.disabled = true;
@@ -5143,14 +5391,16 @@ function renderCanonicalInvoicePreview(renderModel, options = {}) {
   const cancellationPolicy = options.cancellationPolicy !== undefined ? options.cancellationPolicy : model.cancellation_policy;
   const hasCurrentPayments = summary && Number(summary.current_invoice_paid_cents || 0) > 0;
   const hasPriorBalance = summary && Number(summary.prior_unpaid_balance_cents || 0) > 0;
-  const hasAdjustedSummary = summary && (hasPriorBalance || hasCurrentPayments);
+  const hasAdjustedSummary = summary && (hasPriorBalance || hasCurrentPayments || summary.available_credit_cents);
   const summaryRows = hasAdjustedSummary
     ? `
       <tr class="invoice-preview-summary-row"><td colspan="4">Current Charges</td><td>${fmt(summary.current_invoice_total_display)}</td></tr>
-      ${hasCurrentPayments ? `<tr class="invoice-preview-summary-row"><td colspan="4">Payments Applied</td><td>-${fmt(summary.current_invoice_paid_display)}</td></tr>` : ""}
+      ${summary.current_invoice_paid_cents > (summary.credit_applied_cents || 0) ? `<tr class="invoice-preview-summary-row"><td colspan="4">Payments Applied</td><td>-${fmt(summary.direct_payment_display || summary.current_invoice_paid_display)}</td></tr>` : ""}
+      ${summary.credit_applied_cents ? `<tr class="invoice-preview-summary-row"><td colspan="4">Previous Credit Applied</td><td>-${fmt(summary.credit_applied_display)}</td></tr>` : ""}
       ${hasCurrentPayments ? `<tr class="invoice-preview-summary-row"><td colspan="4">Current Invoice Balance</td><td>${fmt(summary.current_invoice_balance_display)}</td></tr>` : ""}
       ${hasPriorBalance ? `<tr class="invoice-preview-summary-row"><td colspan="4">Prior Unpaid Balance</td><td>${fmt(summary.prior_unpaid_balance_display)}</td></tr>` : ""}
-      <tr class="invoice-preview-total"><td colspan="4">TOTAL AMOUNT DUE</td><td>${fmt(summary.total_amount_due_display)}</td></tr>
+      ${summary.available_credit_cents ? `<tr class="invoice-preview-summary-row"><td colspan="4">Credit Held for Future Visits</td><td>${fmt(summary.available_credit_display)}</td></tr>` : ""}
+      <tr class="invoice-preview-total"><td colspan="4">${model.suppress_payment_instructions ? "PAID IN FULL" : "TOTAL AMOUNT DUE"}</td><td>${fmt(summary.total_amount_due_display)}</td></tr>
     `
     : `<tr class="invoice-preview-total"><td colspan="4">${fmt(model.total_label || "TOTAL DUE")}</td><td>${fmt(model.total_display)}</td></tr>`;
   const priorInvoices = hasAdjustedSummary && hasPriorBalance
@@ -5197,7 +5447,7 @@ function renderCanonicalInvoicePreview(renderModel, options = {}) {
         ${summaryRows}
       </tbody></table></div><p class="table-scroll-hint">Scroll sideways to read every column.</p>
       ${priorHtml}
-      <footer class="invoice-preview-payment">
+      <footer class="invoice-preview-payment" ${model.suppress_payment_instructions ? "hidden" : ""}>
         <strong>${fmt(model.payment_title || "Please make checks payable to:")}</strong>
         <div>${fmt(model.payment_name)}</div>
         ${(model.payment_lines || []).map(line => `<div>${fmt(line)}</div>`).join("")}
@@ -5216,6 +5466,8 @@ $("clearDraftInvoiceSelection").onclick = clearDraftInvoiceSelection;
 $("printDraftPacketBtn").onclick = printDraftPacket;
 $("invoiceStatusFilter").onchange = () => { state.invoiceLibrary.offset = 0; loadInvoices(); };
 $("invoiceDraftMonthFilter").onchange = () => {
+  closeInvoiceWorkspace();
+  state.invoiceLibrary.selectedDraftInvoiceIds.clear();
   state.invoiceLibrary.offset = 0;
   loadInvoices();
 };
@@ -7319,6 +7571,7 @@ async function openPersonRecord(personId, options = {}) {
         <div class="summary-card"><div class="summary-card-label">Total Finalized Invoices</div><div class="summary-card-value">${fmt(summary.total_finalized_invoices)}</div></div>
         <div class="summary-card"><div class="summary-card-label">Total Payments Applied</div><div class="summary-card-value">${money(centString(summary.total_paid_cents))}</div></div>
         <div class="summary-card"><div class="summary-card-label">Current Balance</div><div class="summary-card-value">${money(centString(summary.current_balance_cents))}</div></div>
+        <div class="summary-card"><div class="summary-card-label">Available Credit</div><div class="summary-card-value">${summaryMoney(summary.available_credit_cents)}</div></div>
         <div class="summary-card"><div class="summary-card-label">Account Status</div><div class="summary-card-value">${escapeHtml(summary.account_status || "—")}</div></div>
       </div>
 

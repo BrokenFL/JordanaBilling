@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .payment_services import available_credits
 from .financial_summary import _month_bounds, get_financial_summary
 from .importer import calendar_reconciliation_buckets, candidate_key, resolve_candidate_identity
 from .capture_windows import is_past_capture_window
@@ -159,7 +160,10 @@ def _candidate_has_past_evidence(conn: sqlite3.Connection, candidate_id: str) ->
 
 def _uninvoiced_sessions(conn: sqlite3.Connection, month: str) -> list[dict[str, Any]]:
     return [dict(row) for row in conn.execute(
-        """SELECT s.id AS session_id, s.session_date, s.start_at, s.raw_calendar_title AS title,
+        """SELECT s.id AS session_id, s.candidate_id, s.session_date, s.start_at, s.raw_calendar_title AS title,
+                  (SELECT billing_name FROM billing_parties WHERE billing_party_id=s.billing_party_id) AS billing_name,
+                  (SELECT i.invoice_id FROM invoices i JOIN invoice_line_items li ON li.invoice_id=i.invoice_id
+                    WHERE li.source_session_id=s.id AND i.status='draft' LIMIT 1) AS invoice_id,
                   COALESCE(s.rate_cents_snapshot, s.approved_rate_cents, 0) AS amount_cents
            FROM sessions s WHERE substr(s.session_date, 1, 7) = ?
              AND s.review_status = 'approved'
@@ -170,13 +174,13 @@ def _uninvoiced_sessions(conn: sqlite3.Connection, month: str) -> list[dict[str,
              AND NOT EXISTS (
                SELECT 1 FROM invoice_line_items li JOIN invoices i ON i.invoice_id = li.invoice_id
                WHERE li.source_session_id = s.id AND i.status = 'finalized')
-           ORDER BY s.start_at LIMIT 50""", (month,)).fetchall()]
+           ORDER BY s.start_at""", (month,)).fetchall()]
 
 
 def _invoice_staging_gaps(conn: sqlite3.Connection, month: str) -> list[dict[str, Any]]:
     """Return approved, invoice-intended sessions absent from every active invoice."""
     rows = conn.execute(
-        """SELECT s.id AS session_id, s.session_date, s.start_at,
+        """SELECT s.id AS session_id, s.candidate_id, s.session_date, s.start_at,
                   s.raw_calendar_title AS title, s.billing_party_id,
                   bp.billing_name, bp.active AS billing_party_active
            FROM sessions s
@@ -201,26 +205,26 @@ def _invoice_staging_gaps(conn: sqlite3.Connection, month: str) -> list[dict[str
             reason = "Bill-to party is inactive"
         else:
             reason = "Not staged on an active invoice"
-        gaps.append({"session_id": row["session_id"], "session_date": row["session_date"],
+        gaps.append({"session_id": row["session_id"], "candidate_id": row["candidate_id"], "session_date": row["session_date"],
                      "start_at": row["start_at"], "title": row["title"], "reason": reason})
     return gaps
 
 
 def _duplicate_finalized_lines(conn: sqlite3.Connection, month: str) -> list[dict[str, Any]]:
     return [dict(row) for row in conn.execute(
-        """SELECT li.source_session_id AS session_id, COUNT(DISTINCT i.invoice_id) AS invoice_count
+        """SELECT li.source_session_id AS session_id, MIN(li.service_date) AS session_date, MIN(i.invoice_id) AS invoice_id, COUNT(DISTINCT i.invoice_id) AS invoice_count
            FROM invoice_line_items li JOIN invoices i ON i.invoice_id = li.invoice_id
            WHERE i.status = 'finalized'
              AND COALESCE(NULLIF(i.billing_month, ''), substr(i.billing_period_start, 1, 7)) = ?
              AND li.source_session_id IS NOT NULL
-           GROUP BY li.source_session_id HAVING COUNT(DISTINCT i.invoice_id) > 1 LIMIT 50""", (month,)).fetchall()]
+           GROUP BY li.source_session_id HAVING COUNT(DISTINCT i.invoice_id) > 1""", (month,)).fetchall()]
 
 
 def _receipt_issues(conn: sqlite3.Connection, month: str) -> list[dict[str, Any]]:
     month_name = calendar.month_name[int(month[5:7])]
     issues: list[dict[str, Any]] = []
     rows = conn.execute(
-        """SELECT pr.receipt_id, pr.receipt_number, pr.pdf_path, pr.snapshot_json,
+        """SELECT pr.receipt_id, pr.payment_id, pr.receipt_number, pr.pdf_path, pr.snapshot_json,
                   MIN(COALESCE(NULLIF(i.billing_month, ''), substr(i.billing_period_start, 1, 7))) AS expected_month
            FROM payment_receipts pr
            JOIN payment_allocations pa ON pa.payment_id = pr.payment_id AND pa.status = 'active'
@@ -236,9 +240,9 @@ def _receipt_issues(conn: sqlite3.Connection, month: str) -> list[dict[str, Any]
         parts = Path(text(row["pdf_path"])).parts
         expected_folder = f"{month_name} {month[:4]}"
         if snapshot_month not in ("", month) or expected_folder not in parts:
-            issues.append({"receipt_id": row["receipt_id"], "receipt_number": row["receipt_number"],
+            issues.append({"receipt_id": row["receipt_id"], "payment_id": row["payment_id"], "receipt_number": row["receipt_number"],
                            "expected_month": month, "stored_month": snapshot_month})
-    return issues[:50]
+    return issues
 
 
 def get_month_close_report(
@@ -248,6 +252,7 @@ def get_month_close_report(
     today = today or date.today()
     month_end = date.fromisoformat(end_text)
     financial = get_financial_summary(conn, selected_month, today=today)
+    financial["available_credit_cents"] = sum(c["available_cents"] for c in available_credits(conn))
     buckets = calendar_reconciliation_buckets(conn, month=selected_month)
     unmapped = _unmapped_past_rows(conn, selected_month)
     duplicates = []
@@ -274,10 +279,12 @@ def get_month_close_report(
     checks.append(_check("review", "Session review", "action_needed" if review else "passed",
         f"{len(review)} past session(s) still need review." if review else "All past sessions are approved or intentionally excluded.",
         count=len(review), items=review, action="review" if review else ""))
-    invoice_items = uninvoiced + duplicate_lines
+    # A missing draft is actionable once. Count a multi-visit draft only once too.
+    drafts = {item["invoice_id"]: item for item in uninvoiced if item["invoice_id"]}
+    invoice_items = list(drafts.values()) + duplicate_lines
     checks.append(_check("invoice_coverage", "Invoice coverage", "action_needed" if invoice_items else "passed",
-        (f"{len(uninvoiced)} approved session(s) are not finalized; {len(duplicate_lines)} appear on multiple finalized invoices."
-         if invoice_items else "Every invoice-eligible approved session is on one finalized invoice."),
+        (f"{len(drafts)} drafts to finish. {len(duplicate_lines)} visits appear on multiple finalized invoices."
+         if invoice_items else "No drafts to finish or duplicate finalized charges found."),
         count=len(invoice_items), items=invoice_items, action="invoices" if invoice_items else ""))
     checks.append(_check("invoice_staging", "Draft coverage", "action_needed" if staging_gaps else "passed",
         f"{len(staging_gaps)} approved invoice-intended session(s) are not on an active draft or finalized invoice." if staging_gaps
@@ -289,7 +296,7 @@ def get_month_close_report(
         f"{len(receipt_issues)} receipt(s) are filed outside the invoice service month." if receipt_issues else "Receipts are filed under their invoice service month.",
         count=len(receipt_issues), items=receipt_issues, action="payments" if receipt_issues else ""))
     blockers = [item for item in checks if item["status"] == "action_needed"]
-    status = "action_needed" if blockers else ("in_progress" if today < month_end else "ready")
+    status = "action_needed" if blockers else ("in_progress" if today < month_end or checks[0]["status"] == "in_progress" else "ready")
     return {"ok": True, "month": selected_month, "status": status, "checked_at": now_iso(),
             "blocker_count": len(blockers), "checks": checks, "financial_summary": financial,
             "edited_event_groups": len(buckets["newer_edited_event_versions"]),

@@ -375,6 +375,54 @@ def _insert_payment_record(
     return dict(row)
 
 
+def available_credits(conn: sqlite3.Connection, party_id: str | None = None) -> list[dict[str, Any]]:
+    """Unspent designated credit, oldest first. Never infer it from a reversal."""
+    return [dict(row) for row in conn.execute("""
+        SELECT p.payment_id, p.billing_party_id, p.received_at, bp.billing_name, bp.person_id,
+               MIN(p.credit_cents - COALESCE(SUM(a.credit_cents), 0),
+                   p.amount_cents - COALESCE(SUM(a.amount_cents), 0)) AS available_cents
+          FROM payments p JOIN billing_parties bp ON bp.billing_party_id=p.billing_party_id
+          LEFT JOIN payment_allocations a ON a.payment_id=p.payment_id AND a.status='active'
+         WHERE p.status='posted' AND p.credit_cents>0 AND (? IS NULL OR p.billing_party_id=?)
+         GROUP BY p.payment_id HAVING available_cents>0
+         ORDER BY p.received_at, p.created_at, p.payment_id
+    """, (party_id, party_id))]
+
+
+def _designate_credit(conn: sqlite3.Connection, payment_id: str, cents: int) -> None:
+    if cents:
+        conn.execute("UPDATE payments SET credit_cents=? WHERE payment_id=?", (cents, payment_id))
+        _audit(conn, "payment", payment_id, "credit_saved", {"amount_cents": cents})
+
+
+def record_credit(conn: sqlite3.Connection, *, party_id: str, amount_cents: int,
+                  payment_date: str, payment_method: str, request_id: str,
+                  reference_number: str | None = None) -> dict[str, Any]:
+    """Record only money not already entered, e.g. an overage on a settled bill."""
+    if type(amount_cents) is not int or amount_cents <= 0:
+        raise ValueError("Payment amount must be greater than zero.")
+    if not text(request_id) or not text(party_id):
+        raise ValueError("Choose an active Bill To and try again.")
+    received = _validate_received_at(payment_date)
+    method = _validate_payment_method(payment_method, required=True)
+    _begin_immediate(conn)
+    try:
+        if not conn.execute("SELECT 1 FROM billing_parties WHERE billing_party_id=? AND active=1",
+                            (party_id,)).fetchone():
+            raise ValueError("Choose an active Bill To and try again.")
+        if not _check_idempotency_key(conn, request_id, "billing_party", party_id, "credit"):
+            raise ValueError("This request has already been processed.")
+        payment = _insert_payment_record(conn, billing_party_id=party_id, amount_cents=amount_cents,
+            received_at=received, method=method, reference_number=reference_number,
+            received_from_name=None, administrative_note=None)
+        _designate_credit(conn, payment["payment_id"], amount_cents)
+        conn.commit()
+        return {"payment_id": payment["payment_id"], "credit_cents": amount_cents}
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def _allocate_payment_to_session_locked(
     conn: sqlite3.Connection,
     *,
@@ -417,14 +465,20 @@ def _allocate_payment_to_session_locked(
         if invoice["bill_to_party_id"] != payment["billing_party_id"]:
             raise ValueError("Invoice Bill To party does not match the payment Bill To party.")
 
+    # New invoice payments are allocated before their excess is designated.
+    # Subsequent manual applications and automatic ones both consume credit.
+    credit = 0
+    if payment["credit_cents"]:
+        credit = min(amount_cents, next((c["available_cents"] for c in
+            available_credits(conn, payment["billing_party_id"]) if c["payment_id"] == payment_id), 0))
     allocation_id = new_id()
     now = now_iso()
     conn.execute(
         """INSERT INTO payment_allocations
            (allocation_id, payment_id, session_id, invoice_line_item_id,
-            amount_cents, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'active', ?, ?)""",
-        (allocation_id, payment_id, session_id, invoice_line_item_id, amount_cents, now, now),
+            amount_cents, credit_cents, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)""",
+        (allocation_id, payment_id, session_id, invoice_line_item_id, amount_cents, credit, now, now),
     )
     _audit(conn, "payment_allocation", allocation_id, "allocation_created", {
         "payment_id": payment_id,
@@ -693,6 +747,39 @@ def void_payment(
         raise
 
 
+def allocate_invoice_funds_locked(conn: sqlite3.Connection, payment_id: str, invoice_id: str,
+                                  amount_cents: int) -> list[dict[str, Any]]:
+    """Caller holds the write transaction and has validated the payer and available amount."""
+    remaining = amount_cents
+    allocations: list[dict[str, Any]] = []
+    for line in _invoice_line_rows_for_invoice(conn, invoice_id):
+        if remaining <= 0:
+            break
+        if not line["source_session_id"]:
+            raise ValueError("Invoice line is missing a source session and cannot accept a payment.")
+        unpaid = int(line["line_amount_cents"] or 0) - invoice_line_paid_amount(conn, line["invoice_line_item_id"])
+        if unpaid <= 0:
+            continue
+        alloc_amount = min(unpaid, remaining)
+        allocations.append(
+            _allocate_payment_to_session_locked(
+                conn,
+                payment_id=payment_id,
+                session_id=line["source_session_id"],
+                amount_cents=alloc_amount,
+                invoice_line_item_id=line["invoice_line_item_id"],
+            )
+        )
+        remaining -= alloc_amount
+    if remaining != 0:
+        raise RuntimeError("Fund application did not fully apply to the invoice.")
+    _audit(conn, "payment", payment_id, "funds_applied", {
+        "invoice_id": invoice_id,
+        "amount_cents": amount_cents,
+    })
+    return allocations
+
+
 def apply_available_funds(
     conn: sqlite3.Connection,
     payment_id: str,
@@ -732,33 +819,7 @@ def apply_available_funds(
         if amount_cents > summary["balance_cents"]:
             raise ValueError("Amount exceeds the current invoice balance.")
 
-        remaining = amount_cents
-        allocations: list[dict[str, Any]] = []
-        for line in _invoice_line_rows_for_invoice(conn, invoice_id):
-            if remaining <= 0:
-                break
-            if not line["source_session_id"]:
-                raise ValueError("Invoice line is missing a source session and cannot accept a payment.")
-            unpaid = int(line["line_amount_cents"] or 0) - invoice_line_paid_amount(conn, line["invoice_line_item_id"])
-            if unpaid <= 0:
-                continue
-            alloc_amount = min(unpaid, remaining)
-            allocations.append(
-                _allocate_payment_to_session_locked(
-                    conn,
-                    payment_id=payment_id,
-                    session_id=line["source_session_id"],
-                    amount_cents=alloc_amount,
-                    invoice_line_item_id=line["invoice_line_item_id"],
-                )
-            )
-            remaining -= alloc_amount
-        if remaining != 0:
-            raise RuntimeError("Fund application did not fully apply to the invoice.")
-        _audit(conn, "payment", payment_id, "funds_applied", {
-            "invoice_id": invoice_id,
-            "amount_cents": amount_cents,
-        })
+        allocations = allocate_invoice_funds_locked(conn, payment_id, invoice_id, amount_cents)
         conn.commit()
         warning = refresh_reports_after_commit(conn)
         result = {
@@ -916,7 +977,7 @@ def list_paid_invoices(conn: sqlite3.Connection, *, billing_month: str | None = 
         SELECT
           p.payment_id,
           p.billing_party_id,
-          p.amount_cents,
+          p.amount_cents - p.credit_cents AS amount_cents,
           p.received_at,
           p.method,
           p.reference_number,
@@ -933,12 +994,15 @@ def list_paid_invoices(conn: sqlite3.Connection, *, billing_month: str | None = 
         LEFT JOIN people bill_to_person ON bill_to_person.person_id = bp.person_id
         WHERE p.source_type = 'paid_at_session_backfill'
           AND p.status = 'posted'
+          AND EXISTS (SELECT 1 FROM payment_allocations a WHERE a.payment_id=p.payment_id
+                      AND a.session_id=p.source_session_id AND a.status='active' AND a.credit_cents=0)
           AND NOT EXISTS (
             SELECT 1
             FROM payment_allocations pa
             JOIN invoice_line_items li ON li.invoice_line_item_id = pa.invoice_line_item_id
             JOIN invoices i ON i.invoice_id = li.invoice_id
             WHERE pa.payment_id = p.payment_id
+              AND pa.session_id = p.source_session_id
               AND pa.status = 'active'
               AND i.status = 'finalized'
               AND i.total_cents <= (
@@ -1010,7 +1074,7 @@ def list_all_payments(conn: sqlite3.Connection, *, billing_month: str | None = N
              LIMIT 1),
             (SELECT substr(COALESCE(s.session_date, s.start_at, p.received_at), 1, 7)
              FROM sessions s
-             WHERE s.id = p.source_session_id)
+             WHERE s.id = p.source_session_id), substr(p.received_at,1,7)
           ) AS invoice_period,
           bp.billing_name AS bill_to_name,
           bp.billing_party_type AS bill_to_type,
@@ -1159,6 +1223,7 @@ def get_payment_detail_view(conn: sqlite3.Connection, payment_id: str) -> dict[s
             "reversal_reason": alloc.get("reversal_reason"),
             "created_at": alloc.get("created_at"),
             "invoice_info": invoice_info,
+            "credit_cents": alloc["credit_cents"],
         })
     correction_history = get_payment_correction_history(conn, payment_id)
     return {
@@ -1176,6 +1241,12 @@ def get_payment_detail_view(conn: sqlite3.Connection, payment_id: str) -> dict[s
         "void_reason": payment.get("void_reason"),
         "allocated_cents": detail["allocated_cents"],
         "unapplied_cents": detail["unapplied_cents"],
+        "available_credit_cents": next((c["available_cents"] for c in available_credits(conn, payment["billing_party_id"])
+                                         if c["payment_id"] == payment_id), 0),
+        "invoice_choices": [{"invoice_id": row["invoice_id"], "invoice_number": row["invoice_number"],
+                             "period": row["invoice_period_display"], "balance_cents": row["balance_cents"]}
+                            for row in list_outstanding_invoices(conn)
+                            if row["bill_to_party_id"] == payment["billing_party_id"]] if detail["unapplied_cents"] else [],
         "allocations": allocations,
         "correction_history": correction_history,
     }
@@ -1205,6 +1276,8 @@ def client_account_summary(conn: sqlite3.Connection, person_id: str) -> dict[str
         "total_billed_cents": total_billed,
         "total_paid_cents": total_paid,
         "current_balance_cents": current_balance,
+        "available_credit_cents": sum(c["available_cents"] for c in available_credits(conn)
+                                      if c["person_id"] == person_id),
         "account_status": account_status,
     }
 
@@ -1259,6 +1332,7 @@ def record_invoice_payment(
     received_from_name: str | None = None,
     administrative_note: str | None = None,
     billing_party_id: str | None = None,
+    confirmed_credit_cents: int = 0,
 ) -> dict[str, Any]:
     """Create one manual payment and allocate it across a finalized invoice atomically."""
     if not text(payment_date):
@@ -1283,8 +1357,11 @@ def record_invoice_payment(
         summary = _invoice_balance_summary(conn, invoice_id)
         if summary["balance_cents"] <= 0:
             raise ValueError("Invoice is already fully paid.")
-        if amount_cents > summary["balance_cents"]:
-            raise ValueError("Payment amount cannot exceed the current invoice balance.")
+        excess = max(amount_cents - summary["balance_cents"], 0)
+        if type(confirmed_credit_cents) is not int or confirmed_credit_cents != excess:
+            if excess and not confirmed_credit_cents:
+                raise ValueError("Payment amount cannot exceed the current invoice balance.")
+            raise ValueError("The balance changed. Review the payment and credit again.")
 
         ref = text(reference_number) if reference_number is not None else None
         from_name = text(received_from_name) if received_from_name is not None else None
@@ -1322,29 +1399,9 @@ def record_invoice_payment(
             received_from_name=from_name,
             administrative_note=note,
         )
-        remaining = amount_cents
-        allocations: list[dict[str, Any]] = []
-        for line in _invoice_line_rows_for_invoice(conn, invoice_id):
-            if remaining <= 0:
-                break
-            if not line["source_session_id"]:
-                raise ValueError("Invoice line is missing a source session and cannot accept a payment.")
-            unpaid_cents = int(line["line_amount_cents"] or 0) - invoice_line_paid_amount(conn, line["invoice_line_item_id"])
-            if unpaid_cents <= 0:
-                continue
-            alloc_amount = min(unpaid_cents, remaining)
-            allocations.append(
-                _allocate_payment_to_session_locked(
-                    conn,
-                    payment_id=payment["payment_id"],
-                    session_id=line["source_session_id"],
-                    amount_cents=alloc_amount,
-                    invoice_line_item_id=line["invoice_line_item_id"],
-                )
-            )
-            remaining -= alloc_amount
-        if remaining != 0:
-            raise RuntimeError("Payment allocation did not fully apply to the invoice.")
+        allocations = allocate_invoice_funds_locked(conn, payment["payment_id"], invoice_id, amount_cents - excess)
+        _designate_credit(conn, payment["payment_id"], excess)
+        payment["credit_cents"] = excess
         conn.commit()
         warning = refresh_reports_after_commit(conn)
         result = {
@@ -1371,11 +1428,15 @@ def record_or_validate_paid_at_session_payment_locked(
     payment_method: str,
     reference_number: str | None = None,
     administrative_note: str | None = None,
+    credit_cents: int = 0,
 ) -> dict[str, Any]:
     """Atomically record or validate a paid-at-session payment and allocation.
 
     Must be run inside an active BEGIN IMMEDIATE write transaction. Does NOT commit.
     """
+    charge = amount_cents - credit_cents
+    if type(credit_cents) is not int or credit_cents < 0 or charge <= 0:
+        raise ValueError("Invalid payment credit.")
     # 1. Query the existing source payment
     existing = conn.execute(
         "SELECT * FROM payments WHERE source_type = 'paid_at_session_backfill' AND source_session_id = ?",
@@ -1416,6 +1477,7 @@ def record_or_validate_paid_at_session_payment_locked(
             "source_session_id": session_id,
         })
 
+        _designate_credit(conn, payment_id, credit_cents)
         # Create allocation
         allocation_id = new_id()
         conn.execute(
@@ -1423,12 +1485,12 @@ def record_or_validate_paid_at_session_payment_locked(
                (allocation_id, payment_id, session_id, invoice_line_item_id,
                 amount_cents, status, created_at, updated_at)
                VALUES (?, ?, ?, NULL, ?, 'active', ?, ?)""",
-            (allocation_id, payment_id, session_id, amount_cents, now, now),
+            (allocation_id, payment_id, session_id, charge, now, now),
         )
         _audit(conn, "payment_allocation", allocation_id, "paid_at_session_allocation_created", {
             "payment_id": payment_id,
             "session_id": session_id,
-            "amount_cents": amount_cents,
+            "amount_cents": charge,
         })
 
         return {"payment_id": payment_id, "outcome": "created"}
@@ -1443,7 +1505,7 @@ def record_or_validate_paid_at_session_payment_locked(
         raise ValueError(f"Inconsistency: paid-at-session payment is not posted (status: {payment['status']}).")
     if payment["billing_party_id"] != billing_party_id:
         raise ValueError("Inconsistency: paid-at-session payment billing party does not match session.")
-    if payment["amount_cents"] != amount_cents:
+    if payment["amount_cents"] != amount_cents or payment["credit_cents"] != credit_cents:
         raise ValueError(
             f"Inconsistency: paid-at-session payment amount ({payment['amount_cents']}) "
             f"does not match session charge ({amount_cents})."
@@ -1455,7 +1517,7 @@ def record_or_validate_paid_at_session_payment_locked(
         (payment["payment_id"],),
     ).fetchall()
 
-    active_allocations = [a for a in allocations if a["status"] == "active"]
+    active_allocations = [a for a in allocations if a["status"] == "active" and not a["credit_cents"]]
 
     # Check for any conflicting active allocations for this session (pointing to other payments)
     session_allocations = conn.execute(
@@ -1465,7 +1527,7 @@ def record_or_validate_paid_at_session_payment_locked(
 
     if not active_allocations:
         # Validate that no other conflicting allocation exists for this session
-        if session_allocations:
+        if session_allocations or any(a["status"] == "reversed" and not a["credit_cents"] for a in allocations):
             raise ValueError("Inconsistency: conflicting active allocations exist for this session.")
 
         # Repair the missing allocation
@@ -1476,12 +1538,12 @@ def record_or_validate_paid_at_session_payment_locked(
                (allocation_id, payment_id, session_id, invoice_line_item_id,
                 amount_cents, status, created_at, updated_at)
                VALUES (?, ?, ?, NULL, ?, 'active', ?, ?)""",
-            (allocation_id, payment["payment_id"], session_id, amount_cents, now, now),
+            (allocation_id, payment["payment_id"], session_id, charge, now, now),
         )
         _audit(conn, "payment_allocation", allocation_id, "paid_at_session_allocation_repaired", {
             "payment_id": payment["payment_id"],
             "session_id": session_id,
-            "amount_cents": amount_cents,
+            "amount_cents": charge,
         })
         return {"payment_id": payment["payment_id"], "outcome": "repaired_allocation"}
 
@@ -1489,7 +1551,7 @@ def record_or_validate_paid_at_session_payment_locked(
         alloc = active_allocations[0]
         if alloc["session_id"] != session_id:
             raise ValueError("Inconsistency: active allocation is for a different session.")
-        if alloc["amount_cents"] != amount_cents:
+        if alloc["amount_cents"] != charge:
             raise ValueError(
                 f"Inconsistency: active allocation amount ({alloc['amount_cents']}) "
                 f"does not match session charge ({amount_cents})."

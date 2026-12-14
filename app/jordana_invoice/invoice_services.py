@@ -20,6 +20,7 @@ from .invoice_rendering import (
 )
 from .invoice_names import format_invoice_person_name
 from .invoice_pdf import generate_invoice_pdf
+from .payment_services import allocate_invoice_funds_locked, available_credits
 from .csv_reports import refresh_reports_after_commit
 from .service_catalog import learn_service, list_services
 from .session_types import get_user_facing_session_label
@@ -329,6 +330,8 @@ def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str)
             "current_invoice_balance_cents": current_balance,
             "prior_unpaid_balance_cents": 0,
             "total_amount_due_cents": current_balance,
+            "credit_applied_cents": 0,
+            "available_credit_cents": 0,
             "prior_invoices": [],
         }
     party = dict(party_row)
@@ -403,6 +406,11 @@ def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str)
         del item["_sort_key"]
 
     total_amount_due = current_balance + prior_unpaid_cents
+    applied_credit = conn.execute("""
+        SELECT COALESCE(SUM(a.credit_cents),0) FROM payment_allocations a
+        JOIN payments p ON p.payment_id=a.payment_id AND p.status='posted'
+        JOIN invoice_line_items l ON l.invoice_line_item_id=a.invoice_line_item_id
+        WHERE l.invoice_id=? AND a.status='active'""", (invoice_id,)).fetchone()[0]
 
     return {
         "version": 1,
@@ -411,6 +419,8 @@ def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str)
         "current_invoice_balance_cents": current_balance,
         "prior_unpaid_balance_cents": prior_unpaid_cents,
         "total_amount_due_cents": total_amount_due,
+        "credit_applied_cents": applied_credit,
+        "available_credit_cents": sum(c["available_cents"] for c in available_credits(conn, invoice["bill_to_party_id"])),
         "prior_invoices": prior_invoices,
     }
 
@@ -1109,7 +1119,7 @@ def list_invoice_records(
     }
 
 
-def get_invoice(conn: sqlite3.Connection, invoice_id: str, *, sync_draft_delivery: bool = True) -> dict[str, Any]:
+def get_invoice(conn: sqlite3.Connection, invoice_id: str, *, sync_draft_delivery: bool = True, apply_credit: bool = True) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM invoices WHERE invoice_id = ?", (invoice_id,)).fetchone()
     if not row:
         raise ValueError("Invoice was not found.")
@@ -1201,6 +1211,17 @@ def get_invoice(conn: sqlite3.Connection, invoice_id: str, *, sync_draft_deliver
     # 3. Compute dynamic summary for draft, or use snapshot for finalized
     if invoice["status"] == "draft":
         effective_summary = calculate_invoice_account_summary(conn, invoice_id)
+        # Previews never spend funds. Revalidate under the finalization lock.
+        available = effective_summary["available_credit_cents"]
+        proposed = min(available, effective_summary["current_invoice_balance_cents"]) if apply_credit else 0
+        effective_summary["credit_applied_cents"] += proposed
+        effective_summary["available_credit_cents"] -= proposed
+        effective_summary["current_invoice_paid_cents"] += proposed
+        effective_summary["current_invoice_balance_cents"] -= proposed
+        effective_summary["total_amount_due_cents"] -= proposed
+        invoice["available_credit_cents"] = available
+        invoice["proposed_credit_cents"] = proposed
+        invoice["apply_credit"] = apply_credit
     else:
         effective_summary = as_finalized_summary
 
@@ -1322,12 +1343,12 @@ def invoice_ineligibility_reasons(
             charge_cents = s.get("approved_rate_cents")
         paid_rows = conn.execute(
             """
-            SELECT p.payment_id, p.billing_party_id, p.amount_cents,
+            SELECT p.payment_id, p.billing_party_id, p.amount_cents - p.credit_cents AS amount_cents,
                    pa.allocation_id, pa.session_id, pa.invoice_line_item_id,
                    pa.amount_cents AS allocation_amount_cents
             FROM payments p
             LEFT JOIN payment_allocations pa
-              ON pa.payment_id = p.payment_id AND pa.status = 'active'
+              ON pa.payment_id = p.payment_id AND pa.status = 'active' AND pa.credit_cents = 0
             WHERE p.source_type = 'paid_at_session_backfill'
               AND p.source_session_id = ?
               AND p.status = 'posted'
@@ -2913,7 +2934,7 @@ def synchronize_draft_delivery_method(conn: sqlite3.Connection, invoice_id: str,
 
 def preview_finalization(conn: sqlite3.Connection, invoice_id: str, *, data: dict[str, Any] | None = None) -> dict[str, Any]:
     _draft(conn, invoice_id)
-    result = get_invoice(conn, invoice_id)
+    result = get_invoice(conn, invoice_id, apply_credit=(data or {}).get("apply_credit", True))
     invoice = result["invoice"]
     lines = result["lines"]
     readiness = validate_invoice_readiness(
@@ -3052,6 +3073,70 @@ def _time_label(start_at: Any, end_at: Any) -> str:
     return start_label or end_label
 
 
+def _paid_visit_locked(conn: sqlite3.Connection, payment_id: str) -> str:
+    """Find or isolate one fully paid visit inside the finalization transaction."""
+    rows = conn.execute("""
+        SELECT i.*, l.invoice_line_item_id, l.service_date, l.line_amount_cents,
+               a.amount_cents AS allocated, p.amount_cents-p.credit_cents AS received
+          FROM payments p JOIN payment_allocations a ON p.payment_id=a.payment_id
+          JOIN invoice_line_items l ON l.invoice_line_item_id=a.invoice_line_item_id
+          JOIN invoices i ON i.invoice_id=l.invoice_id
+          JOIN sessions s ON s.id=l.source_session_id
+         WHERE p.payment_id=? AND p.status='posted' AND p.source_type='paid_at_session_backfill'
+           AND p.source_session_id=a.session_id AND a.session_id=l.source_session_id
+           AND a.credit_cents=0 AND a.status='active' AND i.status IN ('draft','finalized')
+           AND p.billing_party_id=i.bill_to_party_id AND p.billing_party_id=s.billing_party_id
+           AND s.payment_status='paid_at_session' AND s.review_status='approved'
+    """, (payment_id,)).fetchall()
+    if not rows:
+        # Approval may have succeeded while ordinary staging was unavailable.
+        # Recover only a verified posted payment for this exact approved visit.
+        session = conn.execute("""SELECT s.* FROM sessions s JOIN payments p ON p.source_session_id=s.id
+            JOIN payment_allocations a ON a.payment_id=p.payment_id AND a.session_id=s.id
+            WHERE p.payment_id=? AND p.status='posted' AND p.source_type='paid_at_session_backfill'
+              AND a.status='active' AND a.invoice_line_item_id IS NULL AND a.credit_cents=0
+              AND p.billing_party_id=s.billing_party_id AND s.payment_status='paid_at_session'""",
+            (payment_id,)).fetchone()
+        if session and not invoice_ineligibility_reasons(conn, session):
+            target, now = new_id(), now_iso()
+            conn.execute("""INSERT INTO invoices(invoice_id,bill_to_party_id,billing_period_start,
+                billing_period_end,invoice_date,created_at,updated_at) VALUES (?,?,?,?,?,?,?)""",
+                (target, session["billing_party_id"], session["session_date"], session["session_date"],
+                 date.today().isoformat(), now, now))
+            _insert_line_item(conn, target, session, 1)
+            _recalculate(conn, target)
+            _audit(conn, "invoice", target, "paid_visit_staged", {"session_id": session["id"]})
+            return target
+    if len(rows) != 1:
+        raise ValueError("Open Month End to review the paid session and its invoice.")
+    row = rows[0]
+    original = row["invoice_id"]
+    if row["status"] == "finalized":
+        return original
+    if (row["line_amount_cents"] != row["allocated"] or row["allocated"] != row["received"]
+            or row["adjustment_cents"] or row["correction_of_invoice_id"]):
+        raise ValueError("Review this draft in Invoices before printing.")
+    if len(invoice_line_rows(conn, original)) == 1:
+        return original
+    # Preserve the line UUID and allocation. Roll back both drafts on failure.
+    target, now = new_id(), now_iso()
+    conn.execute("""INSERT INTO invoices
+        (invoice_id,bill_to_party_id,billing_period_start,billing_period_end,invoice_date,
+         delivery_method,filing_owner_kind,filing_owner_record_id,filing_owner_person_id,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (target, row["bill_to_party_id"], row["service_date"], row["service_date"], row["invoice_date"],
+         row["delivery_method"], row["filing_owner_kind"], row["filing_owner_record_id"],
+         row["filing_owner_person_id"], now, now))
+    conn.execute("UPDATE invoice_line_items SET invoice_id=?, sort_order=1, updated_at=? WHERE invoice_line_item_id=?",
+                 (target, now, row["invoice_line_item_id"]))
+    conn.execute("UPDATE invoices SET revision=revision+1 WHERE invoice_id=?", (original,))
+    for key in (original, target):
+        _recalculate(conn, key)
+        _audit(conn, "invoice", key, "paid_visit_separated", {"original": original, "target": target,
+               "line_id": row["invoice_line_item_id"]})
+    return target
+
+
 def finalize_invoice(
     conn: sqlite3.Connection,
     invoice_id: str,
@@ -3061,16 +3146,20 @@ def finalize_invoice(
     insurance_coding_included: bool = False,
     insurance_diagnosis_code: str = "",
     cancellation_policy_included: bool = False,
+    apply_credit: bool = True,
+    expected_credit_cents: int | None = None,
+    paid_visit_payment_id: str | None = None,
 ) -> dict[str, Any]:
-    existing = conn.execute("SELECT status, pdf_path FROM invoices WHERE invoice_id = ?", (invoice_id,)).fetchone()
-    if not existing:
-        raise ValueError("Invoice was not found.")
-    if existing["status"] == "finalized":
-        if not existing["pdf_path"]:
-            raise ValueError("No PDF file is stored for this invoice.")
-        return get_invoice(conn, invoice_id)
-    if existing["status"] != "draft":
-        raise ValueError("Only a draft invoice can be finalized.")
+    if not paid_visit_payment_id:
+        existing = conn.execute("SELECT status, pdf_path FROM invoices WHERE invoice_id = ?", (invoice_id,)).fetchone()
+        if not existing:
+            raise ValueError("Invoice was not found.")
+        if existing["status"] == "finalized":
+            if not existing["pdf_path"]:
+                raise ValueError("No PDF file is stored for this invoice.")
+            return get_invoice(conn, invoice_id)
+        if existing["status"] != "draft":
+            raise ValueError("Only a draft invoice can be finalized.")
     _backup_operational_database_before(conn, "invoice_finalization")
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -3084,6 +3173,11 @@ def finalize_invoice(
     pdf_path: Path | None = None
     pdf_existed_before = False
     try:
+        if paid_visit_payment_id:
+            invoice_id = _paid_visit_locked(conn, paid_visit_payment_id)
+            if conn.execute("SELECT status FROM invoices WHERE invoice_id=?", (invoice_id,)).fetchone()[0] == "finalized":
+                conn.rollback()
+                return get_invoice(conn, invoice_id)
         synchronize_draft_delivery_method(conn, invoice_id, commit=False)
         insurance_payload = {
             "insurance_coding_included": insurance_coding_included,
@@ -3175,8 +3269,26 @@ def finalize_invoice(
                 "reason": correction_reason,
             })
 
+        # Only exact Bill To IDs can share money. Oldest credit is used first.
+        credits = available_credits(conn, invoice["bill_to_party_id"])
+        balance = max(0, invoice["total_cents"] - _invoice_paid_cents(conn, invoice_id))
+        if paid_visit_payment_id and balance:
+            raise ValueError("Review this draft in Invoices before printing.")
+        amount = min(balance, sum(c["available_cents"] for c in credits)) if apply_credit else 0
+        if expected_credit_cents is not None and expected_credit_cents != amount:
+            raise ValueError("Available credit changed. Update the preview before finalizing.")
+        for credit in credits:
+            if not amount:
+                break
+            use = min(amount, credit["available_cents"])
+            allocate_invoice_funds_locked(conn, credit["payment_id"], invoice_id, use)
+            amount -= use
+
         # Compute the frozen account summary and store it
         account_summary = calculate_invoice_account_summary(conn, invoice_id)
+        if paid_visit_payment_id:
+            # A single visit document must not request payment for earlier bills.
+            account_summary.update(prior_invoices=[], prior_unpaid_balance_cents=0, total_amount_due_cents=0)
         import json
         summary_json = json.dumps(account_summary)
         conn.execute("UPDATE invoices SET account_summary_snapshot = ? WHERE invoice_id = ?", (summary_json, invoice_id))
@@ -3236,6 +3348,15 @@ def void_invoice(conn: sqlite3.Connection, invoice_id: str, reason: str) -> dict
         ).fetchone()
         if open_correction:
             raise ValueError("Delete the open correction draft before voiding this invoice.")
+        for a in conn.execute("""SELECT a.* FROM payment_allocations a
+                JOIN invoice_line_items l ON a.invoice_line_item_id=l.invoice_line_item_id
+                WHERE l.invoice_id=? AND a.status='active' AND a.credit_cents>0""", (invoice_id,)).fetchall():
+            if a["credit_cents"] != a["amount_cents"]:
+                raise ValueError("Reverse the mixed payment allocation before voiding this invoice.")
+            conn.execute("""UPDATE payment_allocations SET status='reversed', reversed_at=?, reversal_reason=?,
+                            updated_at=? WHERE allocation_id=?""", (now_iso(), reason, now_iso(), a["allocation_id"]))
+            _audit(conn, "payment_allocation", a["allocation_id"], "credit_returned_on_void",
+                   {"payment_id": a["payment_id"], "amount_cents": a["credit_cents"]})
         now = now_iso()
         conn.execute("UPDATE invoices SET status = 'void', void_reason = ?, voided_at = ?, updated_at = ? WHERE invoice_id = ?", (reason.strip(), now, now, invoice_id))
         _audit(conn, "invoice", invoice_id, "voided", {"reason": reason.strip(), "invoice_number": row["invoice_number"]})

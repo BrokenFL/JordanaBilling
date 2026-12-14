@@ -20,7 +20,7 @@ from .invoice_services import (
     _sanitize_path_part,
     resolve_invoice_filing_owner,
 )
-from .payment_services import _invoice_period_key, get_payment_detail, payment_unapplied_amount
+from .payment_services import available_credits, _invoice_period_key, get_payment_detail, payment_unapplied_amount
 from .receipt_pdf import generate_receipt_pdf
 from .util import new_id, now_iso
 
@@ -254,6 +254,8 @@ def _build_receipt_snapshot(
         "amount_cents": payment["amount_cents"],
         "amount_display": money(payment["amount_cents"]),
         "allocated_cents": detail["allocated_cents"],
+        "credit_cents": next((c["available_cents"] for c in available_credits(conn, payment["billing_party_id"])
+                              if c["payment_id"] == payment_id), 0),
         "unapplied_cents": payment_unapplied_amount(conn, payment_id),
         "unapplied_display": money(payment_unapplied_amount(conn, payment_id)),
         "paid_in_full": paid_in_full,
@@ -301,7 +303,7 @@ def _allocation_snapshot(conn: sqlite3.Connection, alloc: dict[str, Any]) -> dic
                  AND p.status = 'posted'""",
             (line["invoice_line_item_id"],),
         ).fetchone()[0]
-        reference = f"Invoice {invoice['invoice_number'] or invoice['invoice_id']}"
+        reference = f"Invoice {invoice['invoice_number']}" if invoice["invoice_number"] else "Paid at session"
     else:
         paid_cents = conn.execute(
             """SELECT COALESCE(SUM(pa.amount_cents), 0)

@@ -127,7 +127,17 @@
   function initialize() {
     if (initialized || !$("monthlyCalendarForm")) return;
     initialized = true;
-    $("monthlyCalendarMonth").value = previousMonth();
+    const select = $("monthlyCalendarMonth");
+    for (let year = 2099; year >= 2000; year--) {
+      const group = document.createElement("optgroup");
+      group.label = String(year);
+      for (let m = 12; m >= 1; m--) {
+        const label = new Date(year, m-1, 1).toLocaleDateString("en-US", {month:"long", year:"numeric"});
+        group.appendChild(new Option(label, `${year}-${String(m).padStart(2,"0")}`));
+      }
+      select.appendChild(group);
+    }
+    select.value = previousMonth();
     $("monthlyCalendarForm").addEventListener("submit", compare);
     $("monthlyCalendarMonth").addEventListener("change", clearResult);
     $("monthlyCalendarFile").addEventListener("change", clearResult);

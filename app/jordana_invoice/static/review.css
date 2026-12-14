@@ -1382,3 +1382,29 @@ body.responsive-sheet-open {
 .monthly-calendar-table tr:not(.calendar-result-matched) td:nth-child(2) { color: #84521c; font-weight: 600; }
 @media (max-width: 1000px) { .monthly-calendar-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 760px) { .monthly-calendar-review { padding: 15px; } .monthly-calendar-controls .field { width: 100%; min-width: 0; } }
+
+.month-close-money { grid-template-columns: repeat(auto-fit,minmax(155px,1fr)); }
+.month-tools, .credit-item, .month-comparison > div {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 14px;
+}
+.month-close-check-heading section { min-width: 0; overflow-wrap: anywhere; }
+.month-close-check-heading button { flex-shrink: 0; }
+.month-tools { border-top: 1px solid var(--line); padding-top: 18px; }
+.month-close-check summary { font-weight: 650; cursor: pointer; }
+.credit-item { padding-top: 10px; border-top: 1px solid var(--line); }
+.credit-item strong { margin-right: auto; }
+.credit-dialog { max-width: min(440px,92vw); padding: 24px; border: 1px solid var(--line); border-radius: 14px; color: var(--text); }
+.credit-dialog::backdrop { background: #06213d66; }
+.credit-dialog form { display: grid; gap: 14px; }
+.credit-dialog p, .credit-dialog h3 { margin: 0; line-height: 1.5; }
+.credit-dialog .actions { display: flex; justify-content: flex-end; gap: 10px; }
+.credit-note { display: flex; align-items: center; gap: 10px; padding: 14px; background: #edf8f1; color: #195c35; border-radius: 8px; margin: 10px 0; }
+#creditError { color: #a31d16; }
+#payerCredits { margin-bottom: 16px; }
+#paidRows td:last-child { white-space: normal; }
+#paidRows td:last-child button { margin: 2px 0; }
+
+.paid-visit-banner button { margin-left: 10px; }
+.month-close-check.action-needed p { line-height: 1.45; }
+#monthCloseView .inline-field { white-space: nowrap; }
+#monthCloseView .reconciliation-toolbar { margin: 0; }
