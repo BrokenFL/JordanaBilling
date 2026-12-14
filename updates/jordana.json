@@ -1,9 +1,9 @@
 {
   "enabled": true,
-  "version": "0.1.0.post46",
-  "release_label": "v0.1.0-test.46",
-  "commit": "5659229c7b30d534bea7dc0e93a66023414ef775",
-  "sha256": "ceb9b1e467046ff5ef0e487b2ea6970b6cbdd40d11ce13934c1159d7bc2b2005",
-  "url": "https://github.com/BrokenFL/JordanaBilling/releases/download/v0.1.0-test.46/JordanaBilling-v0.1.0-test.46-5659229c7b30-macos-arm64.dmg",
-  "notes": "## What\u2019s new\n\n- Faster startup and a quicker first page in Review.\n- Quit closes promptly while the app is waiting for Google Sheets. An in-progress database save finishes before shutdown.\n- Updates show download, verification, and installation progress. The replacement runtime is prepared before the app restarts.\n\nUse **Check for Updates \u2192 Update and restart** in the installed app.\n"
+  "version": "0.1.0.post47",
+  "release_label": "v0.1.0-test.47",
+  "commit": "2560b4654e6f416d54cfe57eb6c6ec5e6b5fd937",
+  "sha256": "238e0182c228a40b97f3394adcd700d7f2159b214cc0a1872c062a67a4fe7186",
+  "url": "https://github.com/BrokenFL/JordanaBilling/releases/download/v0.1.0-test.47/JordanaBilling-v0.1.0-test.47-2560b4654e6f-macos-arm64.dmg",
+  "notes": "## What\u2019s new\n\n- Open **Month End** to review one service month. Start with the items that need attention. You can open a draft or check an appointment directly from the list.\n- The separate Reconciliation tab has moved to **Month End \u2192 Advanced calendar recovery**. Use it if a visit appears missing or duplicated.\n- When a client overpays, enter the full payment and choose **Keep as credit**. If you already recorded the amount due, use **Payments \u2192 Record Credit** for only the unrecorded extra. The next invoice for that Bill To shows the credit and applies it when finalized. You can hold it for later.\n- After approving a paid visit, choose **Print Paid Invoice** or **Print Receipt**. You can also find the visit under **Payments \u2192 Paid**. Other visits stay on their draft.\n- Choose the service period from a dropdown in Invoices and Payments.\n\nUse **Check for Updates \u2192 Update and restart** in the installed app.\n"
 }
