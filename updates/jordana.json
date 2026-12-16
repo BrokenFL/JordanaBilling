@@ -1,9 +1,9 @@
 {
   "enabled": true,
-  "version": "0.1.0.post47",
-  "release_label": "v0.1.0-test.47",
-  "commit": "2560b4654e6f416d54cfe57eb6c6ec5e6b5fd937",
-  "sha256": "238e0182c228a40b97f3394adcd700d7f2159b214cc0a1872c062a67a4fe7186",
-  "url": "https://github.com/BrokenFL/JordanaBilling/releases/download/v0.1.0-test.47/JordanaBilling-v0.1.0-test.47-2560b4654e6f-macos-arm64.dmg",
-  "notes": "## What\u2019s new\n\n- Open **Month End** to review one service month. Start with the items that need attention. You can open a draft or check an appointment directly from the list.\n- The separate Reconciliation tab has moved to **Month End \u2192 Advanced calendar recovery**. Use it if a visit appears missing or duplicated.\n- When a client overpays, enter the full payment and choose **Keep as credit**. If you already recorded the amount due, use **Payments \u2192 Record Credit** for only the unrecorded extra. The next invoice for that Bill To shows the credit and applies it when finalized. You can hold it for later.\n- After approving a paid visit, choose **Print Paid Invoice** or **Print Receipt**. You can also find the visit under **Payments \u2192 Paid**. Other visits stay on their draft.\n- Choose the service period from a dropdown in Invoices and Payments.\n\nUse **Check for Updates \u2192 Update and restart** in the installed app.\n"
+  "version": "0.1.0.post48",
+  "release_label": "v0.1.0-test.48",
+  "commit": "b8377b92f90431b9d4ab8456aeefb9e9e1fb922f",
+  "sha256": "4ac47d2f716c927bac5742e2aa61de356d243fdf9520e0b436b02545c4a5af39",
+  "url": "https://github.com/BrokenFL/JordanaBilling/releases/download/v0.1.0-test.48/JordanaBilling-v0.1.0-test.48-b8377b92f904-macos-arm64.dmg",
+  "notes": "## What\u2019s new\n\n- Review still opens first. In **Earnings & Reports**, see year-to-date totals, compare two months or years, and open the visits and payments behind each number.\n- **Bill to** remembers saved payers. Choose Self pay or a saved payer for each visit.\n- In **Clients**, an optional invoice service code replaces the standard wording for future individual visits. You can change it for one visit in Review.\n- Invoices and receipts show **Total Due**, **Amount Paid**, the balance and any credit for future visits. **Print Updated Layout** uses the original saved details.\n- Find an invoice by number, client or payer. Mark it sent after you deliver it. Payments separates money received from credit applied.\n- To combine duplicate clients, open the duplicate, select **Merge duplicate clients** and check the record to keep. A merge has no one-click undo.\n- Calendar recovery is now in **Settings \u2192 Support and recovery**.\n\nUse **Check for Updates \u2192 Update and restart** in the installed app.\n"
 }
