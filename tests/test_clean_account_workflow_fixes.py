@@ -120,6 +120,52 @@ class CleanAccountWorkflowFixesTests(unittest.TestCase):
             "primary_person_id": self.client["person_id"],
         })
 
+    def test_switching_saved_payer_round_trip_preserves_clients_and_coverage(self):
+        detail = self._confirmed_client_session()
+        cid = detail["session"]["candidate_id"]
+        client = self.client["person_id"]
+        account = setup_billing_relationship(self.conn, {
+            "payer_kind": "client", "payer_person_id": self.other["person_id"],
+            "covered_client_ids": [client],
+        })
+        choice = {"account_id": account["account_id"], "billing_party_id": account["billing_party_id"],
+                  "participants": [{"person_id": client}], "use_saved_relationship": True}
+        members = self.conn.execute("SELECT * FROM account_members ORDER BY rowid").fetchall()
+        for _ in range(2):
+            own = save_billing_section(self.conn, cid, {"bill_to_person_id": client, "detach_account": True})
+            self.assertIsNone(own["session"]["account_id"])
+            self.assertEqual(own["billing_party"]["person_id"], client)
+            self.assertIn(account["account_id"], [o["account_id"] for o in own["bill_to_options"]])
+            other = save_relationship_section(self.conn, cid, choice)
+            self.assertEqual(other["session"]["account_id"], account["account_id"])
+            self.assertEqual(other["billing_party"]["billing_party_id"], account["billing_party_id"])
+            self.assertEqual(other["participants"], detail["participants"])
+        self.assertEqual(self.conn.execute("SELECT * FROM account_members ORDER BY rowid").fetchall(), members)
+
+    def test_saved_payer_rejects_stale_choice_and_partial_coverage(self):
+        detail = self._confirmed_client_session()
+        cid = detail["session"]["candidate_id"]
+        client = self.client["person_id"]
+        account = setup_billing_relationship(self.conn, {
+            "payer_kind": "organization", "organization_billing_party_id": self.org["billing_party_id"],
+            "covered_client_ids": [client],
+        })
+        choice = {"account_id": account["account_id"], "billing_party_id": account["billing_party_id"],
+                  "participants": [{"person_id": client}], "use_saved_relationship": True}
+        for override in [{"participants": [{"person_id": self.other["person_id"]}]},
+                         {"billing_party_id": self.other_org["billing_party_id"]}]:
+            with self.assertRaisesRegex(ValueError, "no longer available"):
+                save_relationship_section(self.conn, cid, {**choice, **override})
+        self.conn.execute("UPDATE client_accounts SET active=0 WHERE account_id=?", (account["account_id"],))
+        with self.assertRaisesRegex(ValueError, "no longer available"):
+            save_relationship_section(self.conn, cid, choice)
+        self.conn.execute("UPDATE client_accounts SET active=1 WHERE account_id=?", (account["account_id"],))
+        group = [self.client, self.other]
+        together = save_relationship_section(self.conn, cid, {"participants": group, "primary_person_id": client})
+        self.assertNotIn(account["account_id"], [o["account_id"] for o in together["bill_to_options"]])
+        with self.assertRaisesRegex(ValueError, "no longer available"):
+            save_relationship_section(self.conn, cid, {**choice, "participants": group})
+
     def test_existing_organization_relationship_becomes_eligible_bill_to_after_refresh(self):
         detail = self._confirmed_client_session()
         account = setup_billing_relationship(self.conn, {

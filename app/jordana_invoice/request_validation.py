@@ -453,11 +453,12 @@ def parse_save_relationship_section_request(payload: Any) -> SaveSectionRequest:
     """Parse and validate a save-relationship section request payload.
 
     Accepted fields: participants (list of dicts), account_id,
-    primary_person_id, default_billing_party_id, billing_party_id.
+    primary_person_id, default_billing_party_id, billing_party_id, use_saved_relationship.
     """
     data = _require_object(payload)
 
     _optional_list_of_dicts(data, "participants")
+    _optional_bool(data, "use_saved_relationship")
     _optional_nonempty_str(data, "account_id")
     _optional_nonempty_str(data, "primary_person_id")
     _optional_nonempty_str(data, "default_billing_party_id")
@@ -678,6 +679,7 @@ def parse_update_person_request(payload: Any) -> UpdatePersonRequest:
     _optional_str(data, "first_name")
     _optional_str(data, "last_name")
     _optional_str(data, "preferred_name")
+    _optional_str(data, "invoice_service_code")
     _optional_bool(data, "use_dr_on_invoices")
     _optional_str(data, "person_code")
     _optional_str(data, "billing_email")

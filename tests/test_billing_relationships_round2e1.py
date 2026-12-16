@@ -72,10 +72,11 @@ class TestRound2E1StaticJs(unittest.TestCase):
         self.assertIn("fromReview", self.js)
         self.assertIn("validReturnContext(returnContext)", self.js)
 
-    def test_no_participant_preselection(self):
-        """2. Confirmed participant IDs are NOT auto-preselected under Pays for."""
-        self.assertNotIn("preselectParticipants", self.js)
-        self.assertIn("ctxParticipants", self.js)
+    def test_confirmed_clients_skip_repeated_selection(self):
+        self.assertIn("ctxParticipants.every(p => p.person_id)", self.js)
+        self.assertIn("coveredClients = fixedClients.map", self.js)
+        self.assertIn("step = fromClient ? 3 : 2", self.js)
+        self.assertIn("if (!fromClient) coveredClients = []", self.js)
 
     def test_unresolved_names_not_converted(self):
         """3. Unresolved participant names are not silently converted into people."""

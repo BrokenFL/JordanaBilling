@@ -492,6 +492,7 @@ function renderFinancialSummary(data) {
   const values = {
     invoiceBillableValue: data.total_billable_cents,
     invoiceInvoicedValue: data.total_invoiced_cents,
+    paymentsReceivedValue: data.payments_received_for_month_cents,
     paymentsAppliedValue: data.payments_applied_cents,
     paymentsOutstandingValue: data.outstanding_cents,
   };
@@ -506,18 +507,18 @@ async function loadFinancialSummary() {
   const payments = !$("paymentsView").hidden;
   const month = payments ? state.payments.billingMonth : state.invoiceLibrary.billingMonth;
   const cards = $(payments ? "paymentsSummaryCards" : "invoiceSummaryCards");
-  cards.hidden = !month;
+  cards.hidden = false;
   state.financialSummary.month = month;
   if (payments) await refreshCredits();
-  if (!month || month !== state.financialSummary.month) return;
+  if (month !== state.financialSummary.month) return;
   try {
-    const data = await api(`/api/financial-summary?month=${encodeURIComponent(month)}`);
+    const data = await api(month ? `/api/financial-summary?month=${encodeURIComponent(month)}` : "/api/financial-summary?all=1");
     if (state.financialSummary.month !== month || cards.hidden) return;
     state.financialSummary.data = data;
     renderFinancialSummary(data);
   } catch (_) {
     state.financialSummary.data = null;
-    ["invoiceBillableValue", "invoiceInvoicedValue", "paymentsAppliedValue", "paymentsOutstandingValue"].forEach(id => {
+    ["invoiceBillableValue", "invoiceInvoicedValue", "paymentsReceivedValue", "paymentsAppliedValue", "paymentsOutstandingValue"].forEach(id => {
       const node = $(id);
       if (node) node.textContent = "Unavailable";
     });
@@ -576,7 +577,7 @@ function renderRows(items, total) {
   $("resultCount").textContent = `Showing ${items.length ? state.offset + 1 : 0} to ${state.offset + items.length} of ${total} results`;
   $("candidateRows").innerHTML = items.length ? items.map(item => `
     <tr data-id="${escapeAttr(item.candidate_id)}" class="${state.selected === item.candidate_id ? "selected" : ""}">
-      <td class="status-cell"><span class="dot ${statusColor(item.status, item.classification)}"></span>${calendarBadge(item)}</td>
+      <td class="status-cell"><span class="dot ${statusColor(item.status, item.classification)}"></span>${calendarBadge(item)}<small class="subline">${reviewReason(item)}</small></td>
       <td class="date-cell">${fmt(item.date)}</td>
       <td class="day-cell">${escapeHtml(shortWeekday(item.date))}</td>
       <td class="time-cell">${fmt(item.time)}</td>
@@ -610,6 +611,7 @@ function statusColor(status, classification) {
 }
 
 async function selectCandidate(candidateId) {
+  state.visitCode = null;
   state.selected = candidateId;
   state.editSteps = { clients: false, session: false };
   document.querySelectorAll("#candidateRows tr").forEach(row => row.classList.toggle("selected", row.dataset.id === candidateId));
@@ -641,9 +643,22 @@ function renderInspector(data) {
   const rateChanged = currentRate !== suggestedRate && currentRate !== "";
   const attendanceOutcome = s.appointment_status === "scheduled" ? "completed" : (s.appointment_status || "completed");
   const showCancellation = ["late_cancellation", "timely_cancellation", "cancelled", "no_show"].includes(attendanceOutcome);
-  const showSessionSave = !sessionLocked && (!readiness.session_ready || state.dirty.has("session"));
+  const showSessionSave = !reviewLocked && !sessionLocked && (sessionEditing || !readiness.session_ready || state.dirty.has("session"));
   const showRelationshipSave = !readiness.clients_ready || state.dirty.has("relationship");
-  const showBillingSave = !billingLocked && (!readiness.billing_ready || state.dirty.has("billing"));
+  const singleClient = state.participants.length === 1 ? state.participants[0].person_id : null;
+  const showCode = featureOn("service_codes") && !sessionLocked && !reviewLocked && !showCancellation &&
+    singleClient && singleClient===data.participants?.[0]?.person_id && data.default_service_code && s.billing_session_type!=="custom";
+  const selectedCode = state.visitCode?.client===singleClient && state.visitCode?.session===s.id ?
+    state.visitCode.value : (s.service_code_client_id===singleClient ? s.invoice_service_code : data.default_service_code);
+  const selfSelected = singleClient && effectiveBillingParty?.billing_party_type === "person" && effectiveBillingParty.person_id === singleClient;
+  const savedPayers = (data.bill_to_options || []).filter(o =>
+    o.account_id && !(singleClient && o.billing_party_type === "person" && o.person_id === singleClient));
+  const payerButtons = (featureOn("saved_payers") ? savedPayers : []).map(option => {
+    const selected = option.account_id === s.account_id && option.billing_party_id === effectiveBillingParty?.billing_party_id;
+    const name = option.organization_name || option.billing_name;
+    const duplicate = savedPayers.some(o => o !== option && (o.organization_name || o.billing_name) === name);
+    return `<button type="button" data-saved-payer="${escapeAttr(option.account_id)}" aria-pressed="${selected}">${fmt(name)}${duplicate ? ` · ${fmt(option.account_name)}` : ""}</button>`;
+  }).join("");
   const confirmedDuration = s.custom_duration_minutes || s.approved_duration_minutes || s.duration_minutes;
   const confirmedRate = centString(firstPresent(s.approved_rate_cents, s.suggested_rate_cents));
   const paidAtSessionPayment = data.paid_at_session_payment || null;
@@ -689,7 +704,7 @@ function renderInspector(data) {
 
     <fieldset class="review-values" ${reviewLocked ? "disabled" : ""}>
     <section class="section">
-      <div class="section-title-row"><h3>Clients in this session</h3><span class="save-state" id="relationshipState">Needs review</span></div>
+      <div class="section-title-row"><h3>Clients in this session</h3><span class="save-state" id="relationshipState">${clientsEditing ? "Editing" : readiness.clients_ready ? "Confirmed" : "Needs review"}</span></div>
       <div class="help">Clients attending this session</div>
       ${readiness.clients_ready && !clientsEditing
         ? `<div class="relationship-summary success"><strong>Confirmed</strong><div>${state.participants.map(p => fmt(p.display_name || p.participant_name)).join(", ")}</div></div>`
@@ -706,26 +721,23 @@ function renderInspector(data) {
     </section>
 
     <section class="section">
-      <div class="section-title-row"><h3>Bill to</h3><span class="save-state" id="billingState">Needs review</span></div>
-      <div class="help">Choose which confirmed client should receive and pay the invoice.</div>
-      ${billingLocked
+      <div class="section-title-row"><h3>Bill to</h3><span class="save-state" id="billingState" aria-live="polite">${billingLocked || clientsEditing ? "" : readiness.billing_ready ? "Selected for this visit" : "Choose payer"}</span></div>
+      ${billingLocked || clientsEditing
         ? `<div class="readonly-note">Confirm Client(s) first.</div>`
-        : readiness.billing_ready
-          ? `${billToSummary(data)}
-             <div class="inline-actions">
-               <button id="setSelfPayBtn">Self pay</button>
-               <button id="editBillingRelationship">Change payer or shared billing</button>
-             </div>`
-          : `<label class="field wide">Bill to client<select id="billToClientSelect">${billToClientOptions(data)}</select></label>
-             <div class="inline-actions">
-               <button id="setSelfPayBtn">Self pay</button>
-               <button id="editBillingRelationship">Change payer or shared billing</button>
-               ${showBillingSave ? '<button id="saveBillingBtn" class="save">Save Bill To</button>' : ""}
-             </div>`}
+        : `${billToSummary(data)}
+           ${reviewLocked ? "" : `<div class="help">Choose who receives the invoice for this visit.</div>
+           <div class="inline-actions payer-choices" role="group" aria-label="Bill to for this visit">
+             ${singleClient ? `<button type="button" id="setSelfPayBtn" aria-pressed="${Boolean(selfSelected)}">Self pay</button>` : ""}
+             ${payerButtons}
+             <button id="editBillingRelationship" type="button" title="Change payer or shared billing">+ Add payer</button>
+           </div>
+           ${!singleClient && !readiness.billing_ready ? `<label class="field wide">Bill to client<select id="billToClientSelect">${billToClientOptions(data)}</select></label>
+           <button id="saveBillingBtn" class="save">Save Bill To</button>` : ""}`}`}
     </section>
 
     <section class="section">
-      <div class="section-title-row"><h3>Session Details</h3><span class="save-state" id="sessionState">Needs review</span></div>
+      <div class="section-title-row"><h3>Session Details</h3><span class="save-state" id="sessionState">${state.dirty.has("session") ? "Unsaved changes" : sessionLocked ? "" : readiness.session_ready ? "Confirmed" : "Needs review"}</span></div>
+      ${showCode ? `<label class="field">Service code for this visit<input id="visitServiceCode" maxlength="30" value="${escapeAttr(selectedCode)}" placeholder="Psychotherapy Session"><small>Clear for standard wording on this visit only.</small></label>` : ""}
       ${sessionLocked
         ? `<div class="readonly-note">${!readiness.clients_ready ? "Confirm Client(s) first." : "Confirm Bill To first."}</div>`
         : readiness.session_ready && !sessionEditing
@@ -739,7 +751,7 @@ function renderInspector(data) {
                <label class="field" id="customCodeField" ${s.billing_session_type === "custom" ? "" : "hidden"}>Custom Code<input id="customCodeInput" value="${escapeAttr(s.custom_service_code || "")}"></label>
                <label class="field">Attendance Outcome<select id="attendanceOutcomeInput">${attendanceOutcomeOptions(attendanceOutcome)}</select></label>
                ${showCancellation ? `<label class="field">Cancellation Billing<select id="billingTreatmentInput">${cancellationBillingOptions(s.billing_treatment || "unresolved", attendanceOutcome)}</select></label>` : ""}
-               <label class="field" id="sessionRateField">Rate for this session<input id="approvedRateInput" value="${escapeAttr(currentRate)}" data-suggested-rate="${escapeAttr(suggestedRate)}" data-scheduled-rate="${escapeAttr(scheduledRate)}"><span class="help" id="sessionRateHelp">This rate applies only to this session unless you save it as a future default.</span></label>
+               <label class="field" id="sessionRateField">Charge for this visit<input id="approvedRateInput" value="${escapeAttr(currentRate)}" data-suggested-rate="${escapeAttr(suggestedRate)}" data-scheduled-rate="${escapeAttr(scheduledRate)}"><span class="help" id="sessionRateHelp">This is the amount billed when you approve. It applies to this visit only unless you save a future rate.</span></label>
                <label class="field" id="customCancellationFeeField" hidden>Custom late-cancellation fee ($)<input id="customCancellationFeeInput" inputmode="decimal" value="${escapeAttr(customCancellationFee)}"><span class="help">Enter the amount to charge for this cancellation.</span></label>
                <span class="help field wide" id="sessionRatePreview"></span>
                <label class="field">Payment Handling<select id="paymentInput"><option value="unpaid" ${s.payment_status === "unpaid" ? "selected" : ""}>Invoice billing</option><option value="paid_at_session" ${s.payment_status === "paid_at_session" ? "selected" : ""}>Paid at session</option></select></label>
@@ -766,7 +778,7 @@ function renderInspector(data) {
                    ? '<label class="checkbox-field wide"><input type="checkbox" id="saveFutureJointRate"><span>Save as the future rate for these clients together</span></label>'
                    : '<div class="help">Future defaults can be managed in Rate Card after the clients are confirmed.</div>'}
              </div>` : ""}
-             <div class="inline-actions">${showSessionSave ? '<button id="saveSessionBtn" class="save">Save Session</button>' : ""}</div>`}
+             `}
     </section>
 
     <section class="section">
@@ -784,6 +796,7 @@ function renderInspector(data) {
 
     </fieldset>
     <div class="actions">
+      ${showSessionSave ? '<button id="saveSessionBtn" class="save">Save visit details</button>' : ""}
       ${isSession && !reviewLocked && readiness.all_ready && !isFutureAppointment(s) ? '<button class="approve" id="approveBtn">Approve Session</button>' : ""}
       ${isSession && !reviewLocked && readiness.all_ready && isFutureAppointment(s) ? '<button class="approve" id="approveBtn" disabled>Approve Session</button><div class="readonly-note" id="futureAppointmentNote">' + escapeHtml(futureAppointmentMessage(s)) + '</div>' : ""}
       ${!reviewLocked ? '<button id="duplicateBtn">Mark Duplicate</button><button class="danger" id="excludeBtn">Exclude / Not Billable</button>' : ""}
@@ -839,9 +852,24 @@ function wireInspector() {
       }
     }
   };
+  if ($("visitServiceCode")) $("visitServiceCode").oninput = event=>{
+    state.visitCode={client:state.detail.participants[0].person_id,session:state.detail.session.id,value:event.target.value};
+    markDirty("session");
+  };
   if ($("changeClientsBtn")) $("changeClientsBtn").onclick = () => { state.editSteps.clients = true; markDirty("relationship"); renderInspector(state.detail); };
   if ($("saveBillingBtn")) $("saveBillingBtn").onclick = saveBillingSection;
   if ($("setSelfPayBtn")) $("setSelfPayBtn").onclick = saveSelfPayBilling;
+  document.querySelectorAll("[data-saved-payer]").forEach(button => {
+    button.onclick = () => {
+      const option = state.detail.bill_to_options.find(o => o.account_id === button.dataset.savedPayer);
+      if (option) return switchVisitPayer("save-relationship", {
+        use_saved_relationship: true,
+        account_id: option.account_id,
+        billing_party_id: option.billing_party_id,
+        participants: confirmedSessionClients().map(p => ({person_id: p.person_id})),
+      });
+    };
+  });
   if ($("changeSessionBtn")) $("changeSessionBtn").onclick = () => { state.editSteps.session = true; markDirty("session"); renderInspector(state.detail); };
   if ($("printVisitBtn")) $("printVisitBtn").onclick = () => printPaidVisit($("openPaidAtSessionReceiptBtn").dataset.paymentId);
   if ($("openPaidAtSessionReceiptBtn")) $("openPaidAtSessionReceiptBtn").onclick = () => openPaymentDetail($("openPaidAtSessionReceiptBtn").dataset.paymentId);
@@ -1006,7 +1034,8 @@ function confirmedSessionClients() {
 
 function billToClientOptions(data) {
   const clients = confirmedSessionClients();
-  const options = data.bill_to_options || [];
+  // Saved relationships have their own buttons which also attach the account.
+  const options = (data.bill_to_options || []).filter(option => !option.account_id);
   const selectedPartyId = data.effective_billing_party?.billing_party_id || data.billing_party?.billing_party_id || "";
   if (!clients.length) return `<option value="">Confirm Client(s) first</option>`;
   if (options.length) {
@@ -1213,6 +1242,7 @@ async function createPersonFromInput() {
   const rows = await api(`/api/people?q=${encodeURIComponent(name)}`);
   const exact = rows.find(row => normalizeParticipantName(row.display_name) === normalizeParticipantName(name));
   if (!exact) {
+    if(!await warnSimilarClient(name))return;
     state.participants.push({ display_name: name, participant_name: name, is_primary: state.participants.length === 0, is_proposed: true, source: "manual" });
     $("personInput").value = "";
     renderParticipantChips();
@@ -1266,7 +1296,7 @@ async function createAccountFromInput() {
 function showPersonEditor(index) {
   const p = state.participants[index];
   const split = splitDisplayName(p.display_name || p.participant_name || "");
-  const mergeButton = !p.is_proposed && p.person_id ? '<button id="mergePersonBtn">Merge...</button>' : "";
+  const mergeButton = featureOn("merge") && !p.is_proposed && p.person_id ? '<button id="mergePersonBtn">Merge...</button>' : "";
   const archiveButton = !p.is_proposed && p.person_id ? '<button id="archivePersonBtn" class="danger">Archive Duplicate</button>' : "";
   $("personEditor").hidden = false;
   $("personEditor").innerHTML = `
@@ -1311,17 +1341,10 @@ function showPersonEditor(index) {
   };
   $("cancelPersonEdit").onclick = () => $("personEditor").hidden = true;
   if ($("mergePersonBtn")) $("mergePersonBtn").onclick = async () => {
-    const target = prompt("Merge this client into which existing display name?");
-    if (!target || !p.person_id) return;
-    const rows = await api(`/api/people?q=${encodeURIComponent(target)}`);
-    const survivor = rows.find(row => normalizeParticipantName(row.display_name) === normalizeParticipantName(target)) || rows[0];
-    if (!survivor) return alert("No matching survivor person found.");
-    if (!confirm(`Merge ${p.display_name} into ${survivor.display_name}? The duplicate will be marked inactive, not deleted.`)) return;
-    const merged = await api(`/api/people/${survivor.person_id}/merge`, { method: "POST", body: JSON.stringify({ duplicate_person_id: p.person_id, reason: "Merged from review UI" }) });
-    state.participants[index] = { ...p, person_id: merged.person_id, display_name: merged.display_name };
-    $("personEditor").hidden = true;
-    renderParticipantChips();
-    markSaved("relationship", "Client merged");
+    if (!closeReviewOverlay()) return;
+    location.hash="people/"+p.person_id;
+    await showPersonRecordPage(p.person_id);
+    if($("mergePanel")){$("mergePanel").open=true;$("recordMergeSearch").focus();}
   };
   if ($("archivePersonBtn")) $("archivePersonBtn").onclick = async () => {
     if (!confirm(`Archive ${p.display_name} as an unused duplicate? This will not rewrite approved sessions or delete evidence.`)) return;
@@ -1359,7 +1382,7 @@ function renderRelationshipEditor(data) {
 function openBillingRelationshipSwitcher() {
   const returnContext = buildReturnContext();
   if (!returnContext) return alert("Select a session before changing the billing relationship.");
-  openCreateRelationshipModal(persistReturnContext(returnContext), $("editBillingRelationship"));
+  openCreateRelationshipModal(returnContext, $("editBillingRelationship"));
 }
 
 async function openBillingRelationshipEditor() {
@@ -1430,17 +1453,7 @@ async function saveBillingSection() {
   const payload = selectedValue.startsWith("party:")
     ? { billing_party_id: selectedValue.slice("party:".length) }
     : { bill_to_person_id: selectedValue };
-  const sessionDraft = collectSessionDraftValues();
-  const updated = await api(`/api/review/candidates/${state.selected}/save-billing`, {
-    method: "POST",
-    body: JSON.stringify(payload)
-  });
-  state.detail = updated;
-  state.billingParty = updated.billing_party || updated.effective_billing_party;
-  renderInspector(updated);
-  restoreSessionDraftValues(sessionDraft);
-  markSaved("billing", "Bill to saved");
-  await loadList();
+  await switchVisitPayer("save-billing", payload);
 }
 
 async function saveSelfPayBilling() {
@@ -1449,21 +1462,39 @@ async function saveSelfPayBilling() {
   if (clients.length !== 1 || !clients[0].person_id) {
     return alert("Self pay needs exactly one confirmed client in this session.");
   }
-  const sessionDraft = collectSessionDraftValues();
-  const updated = await api(`/api/review/candidates/${state.selected}/save-billing`, {
-    method: "POST",
-    body: JSON.stringify({
-      bill_to_person_id: clients[0].person_id,
-      detach_account: true,
-    })
+  await switchVisitPayer("save-billing", {
+    bill_to_person_id: clients[0].person_id,
+    detach_account: true,
   });
-  state.detail = updated;
-  state.account = updated.account;
-  state.billingParty = updated.billing_party || updated.effective_billing_party;
-  renderInspector(updated);
-  restoreSessionDraftValues(sessionDraft);
-  markSaved("billing", "Self pay saved");
-  await loadList();
+}
+
+async function switchVisitPayer(action, payload) {
+  const candidateId = state.selected;
+  const choices = document.querySelector(".payer-choices");
+  if (!choices || choices.getAttribute("aria-busy") === "true") return;
+  choices.setAttribute("aria-busy", "true");
+  const buttons = [...choices.querySelectorAll("button"), $("approveBtn"), $("saveBillingBtn"), $("saveSessionBtn")].filter(b => b && !b.disabled);
+  buttons.forEach(b => b.disabled = true);
+  const sessionDraft = $("paymentInput") ? collectSessionDraftValues() : null;
+  try {
+    const updated = await api(`/api/review/candidates/${candidateId}/${action}`, {
+      method: "POST", body: JSON.stringify(payload)
+    });
+    if (state.selected !== candidateId) return;
+    state.detail = updated;
+    state.account = updated.account;
+    state.billingParty = updated.billing_party || updated.effective_billing_party;
+    renderInspector(updated);
+    restoreSessionDraftValues(sessionDraft);
+    if (payload.detach_account) markSaved("billing", "Self pay saved");
+    else markSaved("billing", "Saved for this visit");
+    await loadList();
+  } catch (err) {
+    if (state.selected === candidateId) showReviewActionError(sanitizeUiErrorMessage(err.message, "Reopen the visit and check Bill To."));
+  } finally {
+    choices.removeAttribute("aria-busy");
+    buttons.forEach(b => b.disabled = false);
+  }
 }
 
 async function saveSessionSection() {
@@ -1478,8 +1509,8 @@ async function saveSessionSection() {
     state.pendingSessionDraft = sessionDraft.payment_status === "paid_at_session"
       ? { candidateId: state.selected, values: sessionDraft }
       : null;
-    renderInspector(updated);
     markSaved("session", "Session saved");
+    renderInspector(updated);
     await loadList();
     requestAnimationFrame(() => $("approveBtn")?.scrollIntoView({ behavior: "smooth", block: "center" }));
   } catch (error) {
@@ -1943,6 +1974,7 @@ function collectPayload() {
 
   return {
     ...collectRelationshipPayload(),
+    ...($("visitServiceCode") ? {visit_service_code:$("visitServiceCode").value,code_default:state.detail.default_service_code,code_client_id:state.detail.participants[0].person_id} : {}),
     approved_duration_minutes: approvedMinutes,
     billing_session_type: billingType,
     appointment_status: appointmentStatus,
@@ -2168,6 +2200,7 @@ document.getElementById("invoicesNav").onclick = (event) => {
   history.pushState({}, "", "/invoices");
   showInvoices();
 };
+if (!featureOn("earnings")) $("reportsNav").textContent="Reports";
 document.getElementById("reportsNav").onclick = (event) => {
   event.preventDefault();
   history.pushState({}, "", "/reports");
@@ -2294,6 +2327,7 @@ function reviewOverlayKeydownHandler(e, overlay) {
 const reviewOverlayCtrl = createOverlay({
   overlay: "reviewOverlay",
   closeBtn: "reviewOverlayClose",
+  requestClose: () => closeReviewOverlay(),
   firstFocusSelector: "button, input, select, a[href]",
   keydownHandler: reviewOverlayKeydownHandler,
   bodyLock: false
@@ -2582,11 +2616,12 @@ async function loadOutstandingInvoices(selectedInvoiceId = state.unpaid.selected
 
 function renderOutstandingInvoices(items) {
   const tbody = $("unpaidRows");
+  items = filterByAge(items);
   tbody.innerHTML = items.length
     ? items.map(item => `
       <tr data-invoice-id="${escapeAttr(item.invoice_id)}" class="${state.unpaid.selectedInvoiceId === item.invoice_id ? "selected" : ""}">
         <td><span class="status-pill ${escapeAttr(item.payment_status)}">${escapeHtml(paymentStatusLabel(item.payment_status))}</span></td>
-        <td>${fmt(item.invoice_period_display || invoiceServicePeriodLabel(item))}</td>
+        <td>${fmt(item.invoice_period_display || invoiceServicePeriodLabel(item))}<small class="subline">${invoiceAge(item)}</small></td>
         <td>${fmt(billToListName(item))}</td>
         <td>${money(centString(item.total_cents))}</td>
         <td>${money(centString(item.paid_cents))}</td>
@@ -2936,11 +2971,14 @@ function renderSessions(rows, total) {
       <td>${row.manually_entered ? '<span class="manual-session-label">Manually entered</span>' : fmt(row.calendar_title)}</td>
       <td>${fmt(row.session_length)}</td>
       <td>${money(row.rate)}</td>
-      <td>${escapeHtml(paymentHandlingLabel(row.payment_status))}</td>
+      <td>${settlementLabel(row.settlement)}<small class="subline">${escapeHtml(paymentHandlingLabel(row.payment_status))}</small></td>
       <td>${fmt(row.review_status?.replaceAll("_", " "))}</td>
-      <td class="session-action-cell">${recoveryAction}</td>
+      <td class="session-action-cell">${row.invoice_id ? `<button class="mini" data-view-bill="${escapeAttr(row.invoice_id)}">Invoice</button>` : ""}${recoveryAction}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="10" class="readonly-note">No appointments found.</td></tr>`;
+  $("sessionsRows").querySelectorAll("[data-view-bill]").forEach(btn=>btn.onclick=async()=>{
+    await showInvoices(); await openInvoice(btn.dataset.viewBill);
+  });
   $("sessionsRows").querySelectorAll(".session-row-checkbox").forEach(box => {
     box.onchange = () => {
       if (box.checked) state.sessions.selectedIds.add(box.dataset.cid);
@@ -3161,6 +3199,13 @@ async function showSessions() {
   $("pageTitle").textContent = "Sessions";
   $("pageSubtitle").textContent = "Appointment ledger";
   document.title = "Jordana Billing - Sessions";
+  const dates=$("sessionsDateFilter");
+  try {
+    const result=await api("/api/service-months");
+    for (const key of result.months.reverse()) {
+      if(![...dates.options].some(o=>o.value===key)) dates.add(new Option(monthLabelFromYearMonth(key),key));
+    }
+  } catch (_) { /* Keep the standard date filters. */ }
   await loadSessions();
 }
 
@@ -3172,7 +3217,7 @@ async function showInvoices() {
   $("pageSubtitle").textContent = "Preview, finalize, and preserve invoice history";
   document.title = "Jordana Billing - Invoices";
   const lib = state.invoiceLibrary;
-  if (!lib.loaded) lib.billingMonth = state.financialSummary.month || currentLocalMonth();
+  if (!lib.loaded && !state.hasPeriod) lib.billingMonth = state.financialSummary.month || currentLocalMonth();
   periodOptions($("invoiceDraftMonthFilter"), lib.billingMonth, lib.servicePeriodOptions, true);
   await loadInvoices();
 }
@@ -3181,11 +3226,12 @@ async function showReports() {
   hideViews();
   $("reportsView").hidden = false;
   $("reportsNav").classList.add("active");
-  $("pageTitle").textContent = "Reports";
-  $("pageSubtitle").textContent = "Download billing and appointment exports";
+  $("pageTitle").textContent = $("reportsNav").textContent;
+  $("pageSubtitle").textContent = "";
   document.title = "Jordana Billing - Reports";
   window.JordanaMonthlyCalendarReview?.initialize();
-  await loadReports();
+  $("calendarBackToMonthEnd").onclick = () => { if ($("monthlyCalendarMonth").value) rememberBillingMonth($("monthlyCalendarMonth").value); $("monthCloseNav").click(); };
+  await Promise.all([showEarnings(), loadReports()]);
 }
 
 async function showReconciliation(month = state.monthClose.month || currentLocalMonth()) {
@@ -3230,7 +3276,7 @@ async function showMonthClose() {
 async function runMonthClose() {
   if (state.monthClose.running) return;
   const month = $("monthCloseMonth").value || state.monthClose.month || currentLocalMonth();
-  state.monthClose.month = month;
+  rememberBillingMonth(month);
   state.monthClose.running = true;
   $("runMonthCloseBtn").disabled = true;
   $("monthCloseMonth").disabled = true;
@@ -3286,6 +3332,7 @@ function renderMonthClose(data) {
   const summary = data.financial_summary || {};
   $("monthCloseBillable").textContent = summaryMoney(summary.total_billable_cents);
   $("monthCloseInvoiced").textContent = summaryMoney(summary.total_invoiced_cents);
+  $("monthCloseCollected").textContent = summaryMoney(summary.payments_received_for_month_cents);
   $("monthClosePayments").textContent = summaryMoney(summary.payments_applied_cents);
   $("monthCloseOutstanding").textContent = summaryMoney(summary.outstanding_cents);
   $("monthCloseCredits").textContent = summaryMoney(summary.available_credit_cents);
@@ -3610,7 +3657,7 @@ async function showPayments() {
   $("pageTitle").textContent = "Payments";
   $("pageSubtitle").textContent = "Record payments, review outstanding and paid invoices, and browse the payment ledger";
   document.title = "Jordana Billing - Payments";
-  state.financialSummary.month = state.financialSummary.month || currentLocalMonth();
+  if (!state.hasPeriod) state.financialSummary.month = state.financialSummary.month || currentLocalMonth();
   state.payments.billingMonth = state.financialSummary.month;
   setupPaymentsTabs();
   if (state.payments.activeTab === "outstanding") {
@@ -3632,7 +3679,7 @@ function setupPaymentsTabs() {
   if (periodFilter) {
     periodFilter.value = state.payments.billingMonth || "";
     periodFilter.onchange = () => {
-      state.payments.billingMonth = periodFilter.value;
+      rememberBillingMonth(periodFilter.value);
       closePaymentWorkspace();
       state.unpaid.selectedInvoiceId = null;
       if (state.payments.activeTab === "outstanding") loadOutstandingInvoices(null);
@@ -3756,7 +3803,11 @@ async function openPaidInvoice(invoiceId) {
 
 async function loadAllPayments() {
   const month = state.payments.billingMonth;
-  const data = await api(`/api/payments${paymentPeriodQuery()}`);
+  const basis = $("paymentBasis").value;
+  const params = new URLSearchParams(paymentPeriodQuery());
+  params.set("basis", basis);
+  const data = await api(`/api/payments?${params}`);
+  if (basis !== $("paymentBasis").value) return;
   if (month !== state.payments.billingMonth) return;
   updatePaymentPeriodOptions(data.service_period_options || []);
   state.payments.allPaymentsItems = data.items || [];
@@ -3771,16 +3822,17 @@ function renderAllPayments(items) {
       <tr data-payment-id="${escapeAttr(item.payment_id)}">
         <td>${fmt(item.received_at)}</td>
         <td>${fmt(billToListName(item, "bill_to_name"))}</td>
-        <td>${fmt(item.invoice_period_display || "—")}</td>
+        <td>${item.applied_periods.map(p=>escapeHtml(monthLabelFromYearMonth(p.month))+" "+dollars(p.amount)).join("<br>") || "—"}</td>
         <td>${escapeHtml(paymentMethodLabel(item.method))}</td>
         <td>${fmt(item.reference_number)}</td>
         <td>${fmt(item.received_from_name)}</td>
-        <td>${money(centString(item.amount_applied_cents))}</td>
+        <td>${dollars(item.amount_cents)}${state.payments.billingMonth && !item.received_at.startsWith(state.payments.billingMonth) ? '<small class="subline">Other month</small>' : ""}</td>
+        <td>${money(centString(item.amount_applied_cents))}${item.period_credit_cents ? `<small class="subline">Includes ${dollars(item.period_credit_cents)} credit</small>` : ""}</td>
         <td><span class="status-pill ${escapeAttr(item.status)}">${escapeHtml(paymentStatusLabel(item.status))}</span></td>
         <td><button class="mini" data-open-payment="${escapeAttr(item.payment_id)}">Open</button></td>
       </tr>
     `).join("")
-    : '<tr class="empty-row"><td colspan="9">No payments recorded.</td></tr>';
+    : '<tr class="empty-row"><td colspan="10">No payments recorded.</td></tr>';
   document.querySelectorAll("#allPaymentsRows [data-open-payment]").forEach(btn => {
     btn.onclick = () => openPaymentDetail(btn.dataset.openPayment);
   });
@@ -3814,7 +3866,7 @@ async function openPaymentDetail(paymentId) {
   const receipt = data.receipt || null;
   const correctedReceipts = data.corrected_receipts || [];
   const receiptActions = receipt
-    ? `<button type="button" id="openReceiptBtn">Open Receipt</button><button type="button" id="showReceiptInFinderBtn">Show in Finder</button>`
+    ? `<button type="button" id="openReceiptBtn">Open Receipt</button>${featureOn("copies") ? '<button type="button" title="Original details in the current layout" id="receiptCopyBtn">Print Updated Layout</button>' : ""}${correctedReceipts.length && featureOn("copies") ? '<small class="subline">This copy uses the original receipt. Corrected versions are listed below.</small>' : ""}<button type="button" id="showReceiptInFinderBtn">Show in Finder</button>`
     : correctedReceipts.length
       ? `<span class="help">The original invoice is preserved. Open the corrected receipt below.</span>`
     : data.status === "posted" && activeAllocs.length
@@ -3913,6 +3965,7 @@ async function openPaymentDetail(paymentId) {
   $("paymentDetailOverlayClose").onclick = closePaymentDetailOverlay;
 
   if ($("printVisitDetail")) $("printVisitDetail").onclick = () => printPaidVisit(paymentId);
+  if ($("receiptCopyBtn")) $("receiptCopyBtn").onclick = () => window.open(`/api/payments/${encodeURIComponent(paymentId)}/receipt-copy`, "_blank");
   if ($("openReceiptBtn")) $("openReceiptBtn").onclick = () => { window.open(`/api/payments/${encodeURIComponent(paymentId)}/receipt-pdf`, "_blank"); };
   if ($("showReceiptInFinderBtn")) $("showReceiptInFinderBtn").onclick = async () => {
     try {
@@ -4029,9 +4082,21 @@ function printWrapClass(value) {
   return text.length > 52 || longestWord > 26 ? " print-cell-wrap-fallback" : "";
 }
 
+function paymentSummaryRows(summary) {
+  const rows = summary.rows.map(([label, value]) =>
+    `<tr class="invoice-preview-summary-row"><td colspan="4">${fmt(label)}</td><td>${fmt(value)}</td></tr>`
+  ).join("");
+  return `${rows}
+    <tr class="invoice-preview-total payment-balance">
+      <td colspan="2">${fmt(summary.note)}</td><td colspan="2">Balance Due</td><td>${fmt(summary.balance_display)}</td>
+    </tr>
+    ${summary.credit_display ? `<tr class="payment-credit"><td colspan="4">Credit for Future Visits</td><td>${fmt(summary.credit_display)}</td></tr>` : ""}`;
+}
+
 function renderPaymentReceiptPreview(snapshot, targetId = "paymentReceiptPreview") {
   const target = $(targetId);
   if (!target) return;
+  const summary = snapshot.payment_summary;
   const filing = snapshot.filing_owner || {};
   const eligible = filing.eligible_clients || [];
   const selected = filing.selected || null;
@@ -4052,20 +4117,22 @@ function renderPaymentReceiptPreview(snapshot, targetId = "paymentReceiptPreview
           <h3>${fmt(snapshot.document_title || "DRAFT PAYMENT RECEIPT")}</h3>
           ${snapshot.receipt_number ? `<div><strong>Receipt Number:</strong> ${fmt(snapshot.receipt_number)}</div>` : ""}
           <div><strong>Payment Date:</strong> ${fmt(snapshot.payment_date_display)}</div>
-          <div><strong>Payment Method:</strong> ${fmt(snapshot.payment_method_display)}</div>
-          ${snapshot.reference_number ? `<div><strong>Reference:</strong> ${fmt(snapshot.reference_number)}</div>` : ""}
+          ${!summary ? `<div><strong>Payment Method:</strong> ${fmt(snapshot.payment_method_display)}</div>` : ""}
+          ${!summary && snapshot.reference_number ? `<div><strong>Reference:</strong> ${fmt(snapshot.reference_number)}</div>` : ""}
           ${snapshot.correction ? `<div><strong>Corrects Invoice:</strong> ${fmt(snapshot.correction.source_invoice_number)}</div>` : ""}
           ${snapshot.correction && snapshot.correction.supersedes_receipt_number ? `<div><strong>Supersedes Receipt:</strong> ${fmt(snapshot.correction.supersedes_receipt_number)}</div>` : ""}
         </div>
       </header>
       ${filingHtml}
-      <div class="table-scroll-wrap" role="region" aria-label="Receipt session lines" tabindex="0"><table class="invoice-preview-table receipt-preview-table"><thead><tr><th>Invoice / Session</th><th>Date</th><th>Session Type</th><th>Amount Paid</th><th>Remaining Balance</th></tr></thead><tbody>${(snapshot.allocations || []).map(a => `<tr><td>${fmt(a.reference_display)}</td><td>${fmt(a.service_date_display)}</td><td class="service-cell${printWrapClass(a.description_display)}">${fmt(a.description_display)}</td><td>${money(centString(a.amount_cents))}</td><td>${money(centString(a.remaining_balance_cents))}</td></tr>`).join("")}</tbody></table></div><p class="table-scroll-hint">Scroll sideways to read every column.</p>
+      <div class="table-scroll-wrap" role="region" aria-label="Receipt session lines" tabindex="0"><table class="invoice-preview-table receipt-preview-table"><thead><tr><th>Invoice / Session</th><th>Date</th><th>Session Type</th><th>${summary ? "Visit Charge" : "Amount Paid"}</th><th>${summary ? "Amount Applied" : "Remaining Balance"}</th></tr></thead><tbody>${(snapshot.allocations || []).map(a => `<tr><td>${fmt(a.reference_display)}</td><td>${fmt(a.service_date_display)}</td><td class="service-cell${printWrapClass(a.description_display)}">${fmt(a.description_display)}</td><td>${money(centString(summary ? a.charge_cents : a.amount_cents))}</td><td>${money(centString(summary ? a.amount_cents : a.remaining_balance_cents))}</td></tr>`).join("")}
+        ${summary ? paymentSummaryRows(summary) : ""}</tbody></table></div><p class="table-scroll-hint">Scroll sideways to read every column.</p>
       ${snapshot.correction ? `<p class="help">Corrected receipt for insurance documentation. No additional charge or payment.</p>` : ""}
-      <div class="invoice-payment-summary">
+      ${summary ? "" : `<div class="invoice-payment-summary">
         <div class="payment-summary-card"><label>Amount Received</label><strong>${money(centString(snapshot.amount_cents))}</strong></div>
         <div class="payment-summary-card"><label>Unapplied</label><strong>${money(centString(snapshot.unapplied_cents))}</strong></div>
         <div class="payment-summary-card"><label>Status</label><strong>${snapshot.paid_in_full ? "PAID IN FULL" : "Partial payment"}</strong></div>
-      </div>
+      </div>`}
+      ${snapshot.received_from_name ? `<div class="invoice-notes">Received from ${fmt(snapshot.received_from_name)}</div>` : ""}
       ${(snapshot.insurance_coding || []).length ? `<div class="invoice-preview-insurance">${snapshot.insurance_coding.map(item => `<div>${fmt(item.label)}: ${fmt(item.value)}</div>`).join("")}</div>` : ""}
     </article>
   `;
@@ -4175,7 +4242,7 @@ async function loadReports() {
   const yearSelect = $("reportsYearSelect");
   const generateBtn = $("generateReportsBtn");
   const message = $("reportsRefreshMessage");
-  const diagnosticsBtn = $("downloadSupportDiagnosticsBtn");
+
   errBox.hidden = true;
   if (message) {
     message.textContent = "";
@@ -4213,33 +4280,6 @@ async function loadReports() {
       window.location.href = `/api/reports/download?type=${type}&year=${year}`;
     };
   });
-  if (diagnosticsBtn) diagnosticsBtn.onclick = async () => {
-    if (diagnosticsBtn.disabled) return;
-    diagnosticsBtn.disabled = true;
-    diagnosticsBtn.textContent = "Creating...";
-    try {
-      const result = await api("/api/diagnostics/report-issue", {
-        method: "POST",
-        body: JSON.stringify({
-          area: currentDiagnosticArea(),
-          description: "On-demand support diagnostics from Reports.",
-          ui_state: collectDiagnosticUiState(),
-          frontend_events: state.diagnostics.events.slice(-80)
-        })
-      });
-      downloadDiagnosticReport(result);
-      if (message) {
-        message.textContent = `Downloaded ${result.filename || "support diagnostics"}.`;
-        message.className = "settings-message success";
-      }
-    } catch (err) {
-      errBox.textContent = sanitizeUiErrorMessage(err.message, "Unable to create support diagnostics.");
-      errBox.hidden = false;
-    } finally {
-      diagnosticsBtn.disabled = false;
-      diagnosticsBtn.textContent = "Download Diagnostics JSON";
-    }
-  };
   if (generateBtn) {
     generateBtn.onclick = async () => {
       if (generateBtn.disabled) return;
@@ -4283,7 +4323,8 @@ function renderSyncStatus(status) {
   $("syncReviewItemsChanged").textContent = String(status.review_items_changed || 0);
   $("syncNextAutomatic").textContent = fmtDateTime(status.next_automatic_sync);
   $("syncRawSnapshotCount").textContent = String(status.raw_snapshot_count || 0);
-  $("syncOpenReviewCount").textContent = String(status.open_review_count || 0);
+  $("syncOpenReviewCount").textContent = $("needsReview").textContent || "—";
+  api("/api/status").then(s=>{ $("syncOpenReviewCount").textContent = String(s.needs_review); }).catch(()=>{});
   $("syncLastError").textContent = status.last_error || "-";
 }
 
@@ -4553,6 +4594,35 @@ async function saveBusinessProfile(event) {
 }
 
 async function showSettings() {
+  const diagnosticsBtn = $("downloadSupportDiagnosticsBtn"), message=$("settingsDiagMessage"), errBox=$("settingsDiagError");
+  if (diagnosticsBtn) diagnosticsBtn.onclick = async () => {
+    if (diagnosticsBtn.disabled) return;
+    diagnosticsBtn.disabled = true;
+    diagnosticsBtn.textContent = "Creating...";
+    try {
+      const result = await api("/api/diagnostics/report-issue", {
+        method: "POST",
+        body: JSON.stringify({
+          area: currentDiagnosticArea(),
+          description: "On-demand support diagnostics from Settings.",
+          ui_state: collectDiagnosticUiState(),
+          frontend_events: state.diagnostics.events.slice(-80)
+        })
+      });
+      downloadDiagnosticReport(result);
+      if (message) {
+        message.textContent = `Downloaded ${result.filename || "support diagnostics"}.`;
+        message.className = "settings-message success";
+      }
+    } catch (err) {
+      errBox.textContent = sanitizeUiErrorMessage(err.message, "Unable to create support diagnostics.");
+      errBox.hidden = false;
+    } finally {
+      diagnosticsBtn.disabled = false;
+      diagnosticsBtn.textContent = "Download Diagnostics JSON";
+    }
+  };
+
   hideViews();
   $("settingsView").hidden = false;
   $("settingsNav").classList.add("active");
@@ -4565,6 +4635,7 @@ async function showSettings() {
 function _buildInvoiceQueryParams() {
   const lib = state.invoiceLibrary;
   const params = new URLSearchParams();
+  if (lib.search) params.set("search", lib.search);
   if (lib.status) params.set("status", lib.status);
   if (lib.billingMonth) params.set("billing_month", lib.billingMonth);
   params.set("sort_by", lib.sortBy || "bill_to_last_name");
@@ -4576,6 +4647,7 @@ function _buildInvoiceQueryParams() {
 
 async function loadInvoices() {
   const lib = state.invoiceLibrary;
+  lib.search = $("invoiceSearch").value.trim();
   lib.status = $("invoiceStatusFilter").value || "";
   lib.billingMonth = $("invoiceDraftMonthFilter") ? $("invoiceDraftMonthFilter").value || "" : "";
   lib.sortBy = "bill_to_last_name";
@@ -4600,12 +4672,14 @@ function renderInvoiceLibrary() {
   const tbody = $("invoiceRows");
   renderInvoiceMonthOptions();
   const visibleDraftIds = new Set(items.filter(row => row.status === "draft").map(row => row.invoice_id));
+  document.querySelector(".invoice-batch-toolbar").hidden = !visibleDraftIds.size;
+  tbody.closest("table").classList.toggle("no-draft-selection", !visibleDraftIds.size);
   lib.selectedDraftInvoiceIds = new Set([...lib.selectedDraftInvoiceIds].filter(id => visibleDraftIds.has(id)));
   tbody.innerHTML = items.length
     ? items.map(row => `
       <tr data-invoice="${escapeAttr(row.invoice_id)}">
         <td>${row.status === "draft" ? `<input type="checkbox" class="draft-invoice-select" data-draft-invoice-id="${escapeAttr(row.invoice_id)}" ${lib.selectedDraftInvoiceIds.has(row.invoice_id) ? "checked" : ""} aria-label="Select draft invoice">` : ""}</td>
-        <td><span class="primary">${escapeHtml(invoiceServicePeriodLabel(row))}</span></td>
+        <td><span class="primary">${escapeHtml(invoiceServicePeriodLabel(row))}</span><small class="subline">${fmt(row.invoice_number || "")}${featureOn("delivery") && row.status==="finalized" ? (row.delivery ? " · Sent "+escapeHtml(row.delivery.sent_on) : " · Sent date unknown") : ""}</small></td>
         <td>${fmt(billToListName({...row, current_bill_to_name: row.bill_to_name_snapshot || row.current_bill_to_name}, "current_bill_to_name"))}</td>
         <td>${fmt(row.filing_owner_display || "—")}</td>
         <td>${escapeHtml(row.participants_display || "—")}</td>
@@ -4721,6 +4795,7 @@ function renderInvoiceMonthOptions() {
 function renderDraftMonthTotals() {
   const node = $("draftMonthTotals");
   if (!node) return;
+  node.hidden = !state.invoiceLibrary.status && !state.invoiceLibrary.search && !state.invoiceLibrary.statusTotals?.draft?.count;
   const statusTotals = state.invoiceLibrary.statusTotals || {};
   const draft = statusTotals.draft || {count: 0, total_cents: 0};
   const finalized = statusTotals.finalized || {count: 0, total_cents: 0};
@@ -4947,54 +5022,6 @@ async function showAddSessionsToDraft(data) {
     const updated = await api(`/api/invoices/${i.invoice_id}/add-sessions`, {method:"POST", body:JSON.stringify({session_ids:sessionIds})});
     await loadInvoices(); renderInvoiceEditor(updated);
   };
-}
-
-function buildPreviewSummaryHtml(render, data, invoice) {
-  const summary = render.account_summary;
-  const fallbackTotal = `<tr style="border-top:1px solid #102a43;border-bottom:none;"><td colspan="4" style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${fmt(render.total_label)}</td><td style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${fmt(render.total_display)}</td></tr>`;
-
-  if (summary && (summary.prior_unpaid_balance_cents > 0 || summary.current_invoice_paid_cents > 0)) {
-    const hasPrior = summary.prior_unpaid_balance_cents > 0;
-    const hasPayments = summary.current_invoice_paid_cents > 0;
-
-    const rows = [];
-    rows.push(["Current Charges", fmt(summary.current_invoice_total_display)]);
-    if (hasPayments) {
-      if (summary.current_invoice_paid_cents > (summary.credit_applied_cents || 0)) rows.push(["Payments Applied", `-${fmt(summary.direct_payment_display || summary.current_invoice_paid_display)}`]);
-      if (summary.credit_applied_cents) rows.push(["Previous Credit Applied", `-${fmt(summary.credit_applied_display)}`]);
-      rows.push(["Current Invoice Balance", fmt(summary.current_invoice_balance_display)]);
-    }
-    if (hasPrior) {
-      rows.push(["Prior Unpaid Balance", fmt(summary.prior_unpaid_balance_display)]);
-    }
-
-    if (summary.available_credit_cents) rows.push(["Credit Held for Future Visits", fmt(summary.available_credit_display)]);
-    let rowsHtml = rows.map(([label, amount]) =>
-      `<tr><td colspan="4" style="text-align:right;border-bottom:0.3pt solid #D9E2EC;">${fmt(label)}</td><td style="text-align:right;border-bottom:0.3pt solid #D9E2EC;">${amount}</td></tr>`
-    ).join("");
-    rowsHtml += `<tr style="border-top:1px solid #102a43;border-bottom:none;"><td colspan="4" style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${render.suppress_payment_instructions ? "PAID IN FULL" : "TOTAL AMOUNT DUE"}</td><td style="text-align:right;font-weight:850;font-size:13pt;padding:10px 6px;border-bottom:none;">${fmt(summary.total_amount_due_display)}</td></tr>`;
-
-    let noteHtml = "";
-    const priorList = summary.prior_invoices || [];
-    if (priorList.length > 0 && hasPrior) {
-      if (priorList.length === 1) {
-        const item = priorList[0];
-        noteHtml = `<div style="margin-top:4px;font-size:8pt;color:#42526A;">Includes prior invoice ${fmt(item.invoice_number)} dated ${fmt(item.invoice_date)} &mdash; ${money(centString(item.remaining_balance_cents))} remaining</div>`;
-      } else {
-        const itemsHtml = priorList.map(item => `<div>Invoice ${fmt(item.invoice_number)} &middot; ${fmt(item.invoice_date)} &mdash; ${money(centString(item.remaining_balance_cents))} remaining</div>`).join("");
-        noteHtml = `<div style="margin-top:4px;font-size:8pt;color:#42526A;line-height:1.4;"><strong style="color:#102A43;">Prior unpaid invoices:</strong>${itemsHtml}</div>`;
-      }
-    }
-
-    return { rowsHtml, noteHtml };
-  } else if ((invoice.status === "finalized" || invoice.status === "void") && !data.as_finalized_summary) {
-    return {
-      rowsHtml: fallbackTotal,
-      noteHtml: `<div style="margin: 16px 0; padding: 10px; background: #F0F4F8; color: #42526A; font-size: 9pt; border-radius: 4px; border: 1px dashed #BCCCDC; width: 100%; text-align: center; line-height: 1.4;">Historical account summary snapshot not available for this legacy invoice.</div>`,
-    };
-  }
-
-  return { rowsHtml: fallbackTotal, noteHtml: "" };
 }
 
 function renderFinalizationPreview(preview, insuranceState, cancellationPolicyIncluded = false) {
@@ -5292,13 +5319,14 @@ function renderInvoicePreview(data) {
   const hasStoredPdf = i.status === "finalized" || i.status === "void";
   const pdfUrl = hasStoredPdf ? finalInvoicePdfUrl(i) : "";
   const pdfButtonsHtml = hasStoredPdf
-    ? `<button id="openPdfBtn">Open PDF</button><a class="button-link" id="downloadFinalPdfBtn" href="${escapeAttr(pdfUrl)}" download>Download PDF</a><button id="showPdfInFinderBtn">Show in Finder</button><button id="openClientFolderBtn">Open client invoice folder</button><button id="printPdfBtn">Print PDF</button>`
+    ? `<button id="openPdfBtn">Open PDF</button><a class="button-link" id="downloadFinalPdfBtn" href="${escapeAttr(pdfUrl)}" download>Download PDF</a><button id="showPdfInFinderBtn">Show in Finder</button><button id="openClientFolderBtn">Open client invoice folder</button><button id="printPdfBtn">Print PDF</button>${i.status==="finalized" && featureOn("copies") ? '<button id="invoiceCopyBtn">Print Updated Layout</button>' : ""}`
     : "";
   $("invoiceWorkspace").innerHTML = `<div class="invoice-builder"><button type="button" class="side-panel-close" id="closeInvoicePanel">Close</button><div class="section-title-row"><h3>Invoice Preview</h3><span class="status-pill ${escapeAttr(i.status)}">${fmt(i.status)}</span></div>
     ${voidHtml}
     ${parentCorrectionHtml}
     ${replacementHtml}
     ${paymentSummaryHtml}
+    ${deliveryPanel(i,data.delivery)}
     <div class="relationship-summary"><strong>File invoice under</strong><div>${fmt(filingDisplay || "—")}</div></div>
     <section class="invoice-html-preview-panel" aria-label="Stored invoice preview">
       ${renderCanonicalInvoicePreview(data.render_model)}
@@ -5310,6 +5338,8 @@ function renderInvoicePreview(data) {
   if ($("returnToDraft")) $("returnToDraft").onclick = () => renderInvoiceEditor(data);
   if ($("correctInvoice")) $("correctInvoice").onclick = () => showInvoiceCorrectionDialog(data);
   if ($("voidInvoice")) $("voidInvoice").onclick = async () => { const reason = prompt("Reason for voiding this invoice"); if (!reason) return; const result = await api(`/api/invoices/${i.invoice_id}/void`, {method:"POST", body:JSON.stringify({reason})}); await loadInvoices(); renderInvoicePreview(result); };
+  bindDelivery(i);
+  if ($("invoiceCopyBtn")) $("invoiceCopyBtn").onclick = () => window.open(`/api/invoices/${i.invoice_id}/invoice-copy`, "_blank");
   if ($("openPdfBtn")) $("openPdfBtn").onclick = () => { openFinalInvoicePdf(i); };
   if ($("showPdfInFinderBtn")) $("showPdfInFinderBtn").onclick = () => api(`/api/invoices/${i.invoice_id}/document-action`, {method:"POST", body:JSON.stringify({action:"show_in_finder"})});
   if ($("openClientFolderBtn")) $("openClientFolderBtn").onclick = () => api(`/api/invoices/${i.invoice_id}/document-action`, {method:"POST", body:JSON.stringify({action:"open_client_folder"})});
@@ -5392,7 +5422,7 @@ function renderCanonicalInvoicePreview(renderModel, options = {}) {
   const hasCurrentPayments = summary && Number(summary.current_invoice_paid_cents || 0) > 0;
   const hasPriorBalance = summary && Number(summary.prior_unpaid_balance_cents || 0) > 0;
   const hasAdjustedSummary = summary && (hasPriorBalance || hasCurrentPayments || summary.available_credit_cents);
-  const summaryRows = hasAdjustedSummary
+  const summaryRows = model.payment_summary ? paymentSummaryRows(model.payment_summary) : hasAdjustedSummary
     ? `
       <tr class="invoice-preview-summary-row"><td colspan="4">Current Charges</td><td>${fmt(summary.current_invoice_total_display)}</td></tr>
       ${summary.current_invoice_paid_cents > (summary.credit_applied_cents || 0) ? `<tr class="invoice-preview-summary-row"><td colspan="4">Payments Applied</td><td>-${fmt(summary.direct_payment_display || summary.current_invoice_paid_display)}</td></tr>` : ""}
@@ -5465,7 +5495,14 @@ $("selectAllDraftInvoices").onclick = selectAllVisibleDraftInvoices;
 $("clearDraftInvoiceSelection").onclick = clearDraftInvoiceSelection;
 $("printDraftPacketBtn").onclick = printDraftPacket;
 $("invoiceStatusFilter").onchange = () => { state.invoiceLibrary.offset = 0; loadInvoices(); };
+let invoiceSearchTimer;
+$("invoiceSearch").oninput = () => {
+  clearTimeout(invoiceSearchTimer);
+  invoiceSearchTimer = setTimeout(()=>{ closeInvoiceWorkspace(); state.invoiceLibrary.offset=0; loadInvoices(); },200);
+};
+$("paymentBasis").onchange = () => { closePaymentWorkspace(); loadAllPayments(); };
 $("invoiceDraftMonthFilter").onchange = () => {
+  rememberBillingMonth($("invoiceDraftMonthFilter").value);
   closeInvoiceWorkspace();
   state.invoiceLibrary.selectedDraftInvoiceIds.clear();
   state.invoiceLibrary.offset = 0;
@@ -5726,7 +5763,7 @@ function resetRateCardForm() {
   $("rateAppointmentStatus").value = "scheduled";
   $("rateTimeCategory").value = "standard";
   $("rateAppliesTo").value = "everyone";
-  $("rateEffectiveFrom").value = new Date().toISOString().slice(0, 10);
+  $("rateEffectiveFrom").value = easternToday();
   clearRateScopeSelections();
   syncRateCardCustomFields();
   syncRateCardScopeUi();
@@ -5750,7 +5787,7 @@ function startRateRuleReplacement(row) {
   $("rateCustomCode").value = row.custom_service_code || "";
   $("rateAppointmentStatus").value = row.appointment_status || "scheduled";
   $("rateTimeCategory").value = row.time_category;
-  $("rateEffectiveFrom").value = new Date().toISOString().slice(0, 10);
+  $("rateEffectiveFrom").value = easternToday();
   $("rateAppliesTo").value = row.scope_type === "everyone" ? "everyone" : row.scope_type;
   state.rateCard.resolvedPerson = row.scope_type === "person" ? { person_id: row.person_id, display_name: row.display_name } : null;
   state.rateCard.resolvedAccount = row.scope_type === "account" ? { account_id: row.client_account_id, account_name: row.account_name } : null;
@@ -5767,7 +5804,7 @@ function startRateRuleReplacement(row) {
 }
 
 async function promptToEndRateRule(ruleId) {
-  const effectiveThrough = prompt("End this rule on which date? Use YYYY-MM-DD.", new Date().toISOString().slice(0, 10));
+  const effectiveThrough = prompt("End this rule on which date? Use YYYY-MM-DD.", easternToday());
   if (!effectiveThrough) return;
   await api(`/api/rate-rules/${ruleId}/end`, { method: "POST", body: JSON.stringify({ effective_through: effectiveThrough }) });
   $("rateFormMessage").textContent = "Rate rule ended.";
@@ -7445,9 +7482,9 @@ async function openPersonRecord(personId, options = {}) {
     : billingSetup.length > 1 && activeSetups.length && hasRepairableBillingSetup
       ? `<button class="mini" id="repairDuplicateBillingSetupBtn">Repair Duplicate Setup</button>`
       : "";
-  const billingSetupGuardHtml = billingSetup.length
-    ? `<div class="billing-card-warning billing-card-warning-compact">One billing setup is allowed per client. Edit or reactivate the existing setup instead of adding another.${billingSetup.length > 1 ? " Legacy duplicates can be repaired here without changing finalized invoices or payments." : ""}</div>`
-    : "";
+  const billingSetupGuardHtml = billingSetup.length > 1
+    ? `<div class="billing-card-warning billing-card-warning-compact">One billing setup is allowed per client for their own invoices. Legacy duplicates can be repaired here without changing finalized invoices or payments.</div>`
+    : `<p class="help">These details are for invoices sent to this client. If someone else pays, choose Add payer below.</p>`;
   const billingSetupHtml = billingSetup.length
     ? billingSetup.map(b => {
         const addr = billingAddressSummary(b);
@@ -7507,7 +7544,7 @@ async function openPersonRecord(personId, options = {}) {
     const sessionInfo = `${fmt(p.session_count)} session${p.session_count === 1 ? "" : "s"}${p.most_recent_session_date ? ` • latest ${fmt(p.most_recent_session_date)}` : ""}`;
     const action = relationshipEditAction(p);
     if (isSelfPay) {
-      relationshipLines.push(`<div class="relationship-line"><span>${escapeHtml(personName)} pays for herself</span><span class="relationship-meta">${escapeHtml(sessionInfo)}</span>${action}</div>`);
+      relationshipLines.push(`<div class="relationship-line"><span>${escapeHtml(personName)} · Self pay</span><span class="relationship-meta">${escapeHtml(sessionInfo)}</span>${action}</div>`);
     } else {
       relationshipLines.push(`<div class="relationship-line"><span>${escapeHtml(personName)} is billed to ${escapeHtml(fmt(p.payer_display_name))}</span><span class="relationship-meta">${escapeHtml(sessionInfo)}</span>${action}</div>`);
     }
@@ -7523,8 +7560,8 @@ async function openPersonRecord(personId, options = {}) {
     : `<span class="readonly-note">No billing relationships yet.</span>`;
 
   const accountInfoHtml = (data.accounts || []).length
-    ? data.accounts.map(a => `<div class="compact-list-item"><span>${fmt(a.account_name)} • ${fmt(a.relationship_role)}${a.is_primary ? " • Primary" : ""}</span><button class="mini" data-open-account="${escapeAttr(a.account_id)}">Edit Billing Relationship</button></div>`).join("")
-    : `<span class="readonly-note">No related billing group information.</span>`;
+    ? data.accounts.map(a => `<div class="compact-list-item"><span>${fmt(a.account_name)}</span><button class="mini" data-open-account="${escapeAttr(a.account_id)}">Edit Billing Relationship</button></div>`).join("")
+    : `<span class="readonly-note">No additional payers saved.</span>`;
 
   const sessionsRowsHtml = visibleSessions.length
     ? visibleSessions.map(s => {
@@ -7582,6 +7619,7 @@ async function openPersonRecord(personId, options = {}) {
           <label class="field">Last Name<input id="recordLastName" value="${escapeAttr(data.person.last_name || "")}"></label>
           <label class="field">Preferred Name<input id="recordPreferredName" value="${escapeAttr(data.person.preferred_name || "")}"></label>
           <label class="field">Display Name<input id="recordDisplayName" value="${escapeAttr(data.person.display_name || "")}"></label>
+          ${featureOn("service_codes") ? `<label class="field wide">Invoice service code (optional)<input id="recordServiceCode" maxlength="30" placeholder="Psychotherapy Session" value="${escapeAttr(data.person.invoice_service_code || "")}"><small>Replaces “Psychotherapy Session” on future individual visits. Service codes only. Leave blank for standard wording.</small></label>` : ""}
           <label class="checkbox-field wide"><input id="recordUseDrOnInvoices" type="checkbox" ${data.person.use_dr_on_invoices ? "checked" : ""}><span>Use “Dr.” before this client’s name on invoices</span></label>
           <label class="field">Email<input id="recordPersonEmail" value="${escapeAttr(data.person.billing_email || "")}"></label>
           <label class="field">Phone<input id="recordPersonPhone" value="${escapeAttr(data.person.billing_phone || "")}"></label>
@@ -7591,6 +7629,9 @@ async function openPersonRecord(personId, options = {}) {
         <div class="readonly-note">Name and invoice-title changes apply to future billing and editable drafts. Calendar matching keeps the normal display name. Finalized invoices keep their original historical name.</div>
         <div id="personRecordMessage" class="billing-setup-message"></div>
         <div class="record-actions"><button id="savePersonRecord" class="save">Save Client</button></div>
+        ${featureOn("statements") ? `<details id="statementPanel" class="client-action"><summary>Account activity by payer</summary><div id="statementRows"></div></details>` : ""}
+        ${data.person.active && featureOn("merge") ? `<details class="client-action" id="mergePanel"><summary>Merge duplicate clients</summary>
+          <div class="duplicate-merge-panel"><p>Open the duplicate first. Find the client to keep below. Visits and billing relationships will move to that client. Issued invoices and receipts stay as printed.</p><div class="combobox"><input id="recordMergeSearch" placeholder="Search for the client record to keep"><button class="mini" id="recordMergeSearchBtn">Search</button></div><div id="recordMergeResults" class="compact-list"></div></div></details>` : ""}
       </section>
 
       <section class="client-section">
@@ -7602,10 +7643,13 @@ async function openPersonRecord(personId, options = {}) {
       </section>
 
       <section class="client-section">
-        <h3>Billing Relationships</h3>
-        <div class="relationship-list">${relationshipsHtml}</div>
-        <h4 class="secondary-heading">Related billing group information</h4>
+        <div class="section-title-row"><h3>Billing Relationships</h3>
+          ${data.person.active ? '<button type="button" class="mini" id="addClientPayer">+ Add payer</button>' : ""}
+        </div>
+        <h4 class="secondary-heading">Saved billing relationships</h4>
         <div class="compact-list">${accountInfoHtml}</div>
+        <h4 class="secondary-heading">Payers on past and current visits</h4>
+        <div class="relationship-list">${relationshipsHtml}</div>
       </section>
 
       <section class="client-section">
@@ -7659,7 +7703,7 @@ async function openPersonRecord(personId, options = {}) {
           <h4>Audit History</h4>
           <div class="compact-list">${(data.audit || []).map(entry => `<div class="compact-list-item"><span>${fmt(entry.created_at)} • ${escapeHtml(entry.action || "")}</span></div>`).join("") || "<span class='readonly-note'>No audit history yet.</span>"}</div>
           ${data.person.active ? `<h4>Duplicate Cleanup</h4><div class="readonly-note">Archive is available only after sessions and active billing relationships have been reassigned. Historical evidence is retained.</div><div class="record-actions"><button id="archivePersonRecord" class="danger">Archive Unused Duplicate</button></div>` : ""}
-          ${data.person.active ? `<div class="duplicate-merge-panel"><h4>Merge This Duplicate Into Another Client</h4><div class="readonly-note">Choose the client record to keep. Sessions, billing relationships, aliases, and future billing move to that client. Finalized invoice names and PDFs remain frozen.</div><div class="combobox"><input id="recordMergeSearch" placeholder="Search for the client record to keep"><button class="mini" id="recordMergeSearchBtn">Search</button></div><div id="recordMergeResults" class="compact-list"></div></div>` : ""}
+
         </div>
       </details>
     </div>
@@ -7716,6 +7760,7 @@ async function openPersonRecord(personId, options = {}) {
       }
     };
   };
+  if ($("statementPanel")) $("statementPanel").ontoggle=event=>{if(event.target.open)showStatement(personId,$("statementRows"));};
   if ($("recordMergeSearchBtn")) $("recordMergeSearchBtn").onclick = async () => {
     const query = $("recordMergeSearch").value.trim();
     const results = $("recordMergeResults");
@@ -7731,14 +7776,18 @@ async function openPersonRecord(personId, options = {}) {
       button.onclick = async () => {
         const survivorName = button.dataset.mergeSurvivorName || "the selected client";
         const survivorId = button.dataset.mergeSurvivor;
-        results.innerHTML = `<div class="lifecycle-confirm-box"><p>Merge ${fmt(data.person.display_name)} into ${fmt(survivorName)}? ${fmt(survivorName)} will be kept. Finalized invoices will not change.</p><div class="wizard-confirm-actions"><button type="button" id="recordMergeCancel" class="modal-cancel">Cancel</button><button type="button" id="recordMergeConfirm" class="modal-submit">Merge Clients</button></div><div id="recordMergeError" class="lifecycle-error"></div></div>`;
+        let check;
+        try {check=await api(`/api/people/${survivorId}/merge-preview?duplicate=${encodeURIComponent(personId)}`);}
+        catch(e) {results.textContent="Could not verify these records. Check both clients are active.";return;}
+        results.innerHTML = `<div class="lifecycle-confirm-box">${mergeComparison(check)}<p>Merge ${fmt(data.person.display_name)} into ${fmt(survivorName)}? ${fmt(survivorName)} will be kept. Finalized invoices will not change.</p><div class="wizard-confirm-actions"><button type="button" id="recordMergeCancel" class="modal-cancel">Cancel</button><button type="button" id="recordMergeConfirm" class="modal-submit">Merge Clients</button></div><div id="recordMergeError" class="lifecycle-error"></div></div>`;
         $("recordMergeCancel").onclick = () => { results.innerHTML = ""; $("recordMergeSearch").focus(); };
+        $("recordMergeConfirm").disabled=!!check.blockers.length;
         $("recordMergeConfirm").onclick = async () => {
           $("recordMergeConfirm").disabled = true;
           try {
             const merged = await api(`/api/people/${survivorId}/merge`, {
               method: "POST",
-              body: JSON.stringify({duplicate_person_id: personId, reason: "Merged from client record duplicate cleanup"}),
+              body: JSON.stringify({duplicate_person_id: personId, preview_token:check.preview_token, reason: "Merged from client record duplicate cleanup"}),
             });
             location.hash = `people/${merged.person_id}`;
             await openPersonRecord(merged.person_id);
@@ -7760,6 +7809,7 @@ async function openPersonRecord(personId, options = {}) {
         preferred_name: $("recordPreferredName").value,
         display_name: $("recordDisplayName").value,
         use_dr_on_invoices: $("recordUseDrOnInvoices").checked,
+        ...($("recordServiceCode") ? {invoice_service_code:$("recordServiceCode").value.trim()} : {}),
         billing_email: $("recordPersonEmail").value,
         billing_phone: $("recordPersonPhone").value,
         administrative_notes: $("recordPersonNotes").value,
@@ -7834,6 +7884,9 @@ async function openPersonRecord(personId, options = {}) {
     };
   });
 
+  if ($("addClientPayer")) $("addClientPayer").onclick = () => {
+    openCreateRelationshipModal({coveredClient: {person_id: personId, display_name: data.person.display_name}}, $("addClientPayer"));
+  };
   if ($("addBillingSetupBtn")) $("addBillingSetupBtn").onclick = () => {
     showBillingSetupForm(null, data.person.display_name || "");
   };
@@ -8138,6 +8191,7 @@ $("newPersonBtn").onclick = async () => {
   button.disabled = true;
   button.textContent = "Creating client…";
   try {
+    if(!await warnSimilarClient(name))return;
     const person = await api("/api/people", { method: "POST", body: JSON.stringify({ display_name: name }) });
     await loadPeople();
     location.hash = "people/" + person.person_id;
@@ -8364,6 +8418,16 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
 
   const fromReview = validReturnContext(returnContext);
   const ctxParticipants = (returnContext && Array.isArray(returnContext.participants)) ? returnContext.participants : [];
+  const clientRecord = returnContext?.coveredClient;
+  const fixedClients = fromReview && ctxParticipants.length && ctxParticipants.every(p => p.person_id)
+    ? ctxParticipants : clientRecord?.person_id ? [clientRecord] : [];
+  const fromClient = fixedClients.length > 0;
+  const sessionDraft = fromReview && $("paymentInput") ? collectSessionDraftValues() : null;
+  if (fromClient) {
+    coveredClients = fixedClients.map(p => ({person_id: p.person_id, display_name: p.display_name}));
+    overlay.querySelector(".modal-instruction").textContent =
+      `Who should receive invoices for ${coveredClients.map(c => c.display_name).join(", ")}?`;
+  }
 
   async function suggestPayerFromContext() {
     if (!fromReview || !returnContext.billingPartyId) return;
@@ -8382,7 +8446,7 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
     } catch (_) { /* inactive or missing — no suggestion */ }
   }
 
-  const hasChanges = () => payerType || payerPerson || payerOrg || coveredClients.length > 0;
+  const hasChanges = () => payerType || payerPerson || payerOrg || (!fromClient && coveredClients.length > 0);
 
   function doCancel() {
     if (hasChanges()) {
@@ -8444,7 +8508,7 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
       if (payerType === "client" && !payerPerson) { errorDisplay.textContent = "Select a client."; return; }
       if (payerType === "person" && !payerPerson) { errorDisplay.textContent = "Select a person."; return; }
       if (payerType === "organization" && !payerOrg) { errorDisplay.textContent = "Select an organization."; return; }
-      step = 2;
+      step = fromClient ? 3 : 2;
       renderStep();
     } else if (step === 2) {
       if (coveredClients.length === 0) { errorDisplay.textContent = "Select at least one client."; return; }
@@ -8454,16 +8518,20 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
   }
 
   function goBack() {
-    if (step > 1) { step--; renderStep(); }
+    if (step <= 1) return;
+    if (fromClient) step = 1;
+    else step--;
+    renderStep();
   }
 
   function renderStep() {
-    progressBox.textContent = `Step ${step} of 3`;
+    progressBox.textContent = fromClient ? `Step ${step === 1 ? 1 : 2} of 2` : `Step ${step} of 3`;
     errorDisplay.textContent = "";
     if (step === 1) renderStep1();
     else if (step === 2) renderStep2();
     else if (step === 3) renderStep3();
     renderActions();
+    updateContinueDisabled();
   }
 
   function renderStep1() {
@@ -8505,7 +8573,7 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
       if (type !== "organization") payerOrg = null;
       if (oldType === "client" && type === "person") payerPerson = null;
       if (oldType === "person" && type === "client") payerPerson = null;
-      coveredClients = [];
+      if (!fromClient) coveredClients = [];
     }
     renderStep1();
   }
@@ -9061,10 +9129,10 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
         <div class="wizard-review-value">${coveredNames || "None"}</div>
       </div>
       <div class="wizard-review-section">
-        <label class="wizard-checkbox-label">
+        ${fromClient ? `<p class="help">This payer will be available under Bill to for future visits. You can switch payers for each visit.</p>` : `<label class="wizard-checkbox-label">
           <input type="checkbox" id="wizardFutureSessions" ${useFuture ? "checked" : ""}>
           Use this billing relationship for future sessions involving these clients
-        </label>
+        </label>`}
       </div>
     `;
     const futureCb = document.getElementById("wizardFutureSessions");
@@ -9112,6 +9180,10 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
       if (fromReview) {
         saveBtn.textContent = "Attaching to session…";
         await attachToSession(accountId, billingPartyId, saveBtn);
+      } else if (clientRecord) {
+        closeBillingModal();
+        await openPersonRecord(clientRecord.person_id);
+        $("billingSetupMessage").textContent = "Payer saved. Choose them under Bill to on any visit.";
       } else {
         let nextContext = returnContext;
         if (validReturnContext(returnContext)) {
@@ -9167,16 +9239,10 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
 
   async function attachToSession(accountId, billingPartyId, saveBtn) {
     const attachPayload = {
-      participants: ctxParticipants.map(p => ({
-        person_id: p.person_id,
-        display_name: p.display_name || "",
-        is_primary: !!p.is_primary,
-        relationship_role: p.relationship_role || "",
-      })),
+      use_saved_relationship: true,
+      participants: ctxParticipants.map(p => ({person_id: p.person_id})),
       account_id: accountId,
-      primary_person_id: ctxParticipants.find(p => p.is_primary)?.person_id || ctxParticipants[0]?.person_id || null,
       billing_party_id: billingPartyId,
-      default_billing_party_id: billingPartyId,
     };
 
     try {
@@ -9189,6 +9255,7 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
       clearReturnContext();
       await showReviewWorkbench();
       await selectCandidate(returnContext.candidateId);
+      restoreSessionDraftValues(sessionDraft);
 
       const banner = document.createElement("div");
       banner.className = "relationship-summary success";
@@ -9251,7 +9318,7 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
   overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) doCancel(); });
   document.addEventListener("keydown", billingModalTrapKeydown);
   (async () => {
-    await suggestPayerFromContext();
+    if (!fromClient) await suggestPayerFromContext();
     renderStep();
   })();
 }

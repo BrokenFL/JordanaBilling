@@ -12,6 +12,8 @@ from .invoice_rendering import (
     compact_address_lines,
     format_long_date,
     money,
+    payment_method_label,
+    payment_summary,
     resolve_logo_path,
     split_snapshot_lines,
 )
@@ -20,7 +22,7 @@ from .invoice_services import (
     _sanitize_path_part,
     resolve_invoice_filing_owner,
 )
-from .payment_services import available_credits, _invoice_period_key, get_payment_detail, payment_unapplied_amount
+from .payment_services import available_credits, _invoice_period_key, get_payment_detail
 from .receipt_pdf import generate_receipt_pdf
 from .util import new_id, now_iso
 
@@ -214,7 +216,14 @@ def _build_receipt_snapshot(
     if require_filing_owner and not filing.get("selected"):
         raise ValueError(filing.get("message") or "Choose which client this receipt should be filed under.")
 
-    paid_in_full = bool(all(int(row["remaining_balance_cents"] or 0) == 0 for row in allocation_rows))
+    # On a first printing after an overpayment has been spent, later credit
+    # allocations explain the excess but do not add charges to the original bill.
+    direct_rows = [row for row in allocation_rows if row["amount_cents"] > row["credit_cents"]]
+    credit_used_later = sum(row["credit_cents"] for row in allocation_rows) if direct_rows else 0
+    due, remaining = _receipt_balances(conn, payment, direct_rows or allocation_rows)
+    credit = next((c["available_cents"] for c in available_credits(conn, payment["billing_party_id"])
+                   if c["payment_id"] == payment_id), 0)
+    unapplied = detail["unapplied_cents"]
     payment_date = str(payment["received_at"])[:10]
     filing_month, filing_month_source = _receipt_filing_month(allocation_rows, payment_date)
     sender_lines = [
@@ -248,17 +257,23 @@ def _build_receipt_snapshot(
         "filing_month": filing_month,
         "filing_month_source": filing_month_source,
         "payment_method": payment["method"],
-        "payment_method_display": _payment_method_label(payment["method"]),
+        "payment_method_display": payment_method_label(payment["method"]),
         "reference_number": payment["reference_number"] or "",
         "received_from_name": payment["received_from_name"] or "",
         "amount_cents": payment["amount_cents"],
         "amount_display": money(payment["amount_cents"]),
         "allocated_cents": detail["allocated_cents"],
-        "credit_cents": next((c["available_cents"] for c in available_credits(conn, payment["billing_party_id"])
-                              if c["payment_id"] == payment_id), 0),
-        "unapplied_cents": payment_unapplied_amount(conn, payment_id),
-        "unapplied_display": money(payment_unapplied_amount(conn, payment_id)),
-        "paid_in_full": paid_in_full,
+        "credit_cents": credit,
+        "unapplied_cents": unapplied,
+        "unapplied_display": money(unapplied),
+        "paid_in_full": remaining == 0,
+        "due_before_payment_cents": due,
+        "balance_due_cents": remaining,
+        "payment_summary": payment_summary(
+            due=due, received=payment["amount_cents"], balance=remaining, credit=credit,
+            methods=[{"method": payment["method"], "reference": payment["reference_number"]}],
+            unapplied=unapplied-credit, credit_used_later=credit_used_later,
+        ),
         "bill_to_party_id": payment["billing_party_id"],
         "bill_to_lines": [line for line in bill_to_lines if line],
         "payer": dict(party),
@@ -273,6 +288,44 @@ def _build_receipt_snapshot(
     }
 
 
+def _receipt_balances(conn: sqlite3.Connection, payment: dict, rows: list[dict]) -> tuple[int, int]:
+    """Count each bill once, including lines this payment didn't reach.
+
+    A visit paid in person stands alone even when staged on a monthly draft.
+    For a late first printing, exclude payments posted after this one.
+    """
+    groups = {}
+    for row in rows:
+        visit = row["session_id"] == payment["source_session_id"] or not row["invoice_id"]
+        key = ("session", row["session_id"]) if visit else ("invoice", row["invoice_id"])
+        groups.setdefault(key, []).append(row)
+    due = remaining = 0
+    for (kind, key), items in groups.items():
+        if kind == "invoice":
+            total = conn.execute("SELECT total_cents FROM invoices WHERE invoice_id=?", (key,)).fetchone()[0]
+            scope = "l.invoice_id"
+        else:
+            total = items[0]["charge_cents"]
+            scope = "a.session_id"
+        # Allocations are inserted in posting order, including same-day payments.
+        entries = conn.execute(f"""
+            SELECT a.payment_id, a.amount_cents
+            FROM payment_allocations a
+            JOIN payments p ON p.payment_id=a.payment_id AND p.status='posted'
+            LEFT JOIN invoice_line_items l ON l.invoice_line_item_id=a.invoice_line_item_id
+            WHERE {scope}=? AND a.status='active' ORDER BY a.created_at, a.rowid
+        """, (key,)).fetchall()
+        prior = 0
+        for entry in entries:
+            if entry["payment_id"] == payment["payment_id"]:
+                break
+            prior += entry["amount_cents"]
+        before = max(total-prior, 0)
+        due += before
+        remaining += max(before-sum(item["amount_cents"] for item in items), 0)
+    return due, remaining
+
+
 def _allocation_snapshot(conn: sqlite3.Connection, alloc: dict[str, Any]) -> dict[str, Any]:
     session = conn.execute("SELECT * FROM sessions WHERE id = ?", (alloc["session_id"],)).fetchone()
     if not session:
@@ -284,7 +337,7 @@ def _allocation_snapshot(conn: sqlite3.Connection, alloc: dict[str, Any]) -> dic
         if line:
             invoice = conn.execute("SELECT * FROM invoices WHERE invoice_id = ?", (line["invoice_id"],)).fetchone()
     participants = ""
-    description = "Session payment"
+    description = session["invoice_service_code"] or "Session payment"
     duration_minutes = session["approved_duration_minutes"] or session["duration_minutes"]
     if line:
         participants = line["participants_snapshot"] or ""
@@ -330,6 +383,7 @@ def _allocation_snapshot(conn: sqlite3.Connection, alloc: dict[str, Any]) -> dic
         "description_display": description,
         "duration_display": f"{int(duration_minutes)} min" if duration_minutes is not None else "",
         "amount_cents": alloc["amount_cents"],
+        "credit_cents": alloc["credit_cents"],
         "amount_display": money(alloc["amount_cents"]),
         "charge_cents": charge_cents,
         "remaining_balance_cents": remaining,
@@ -491,17 +545,6 @@ def _receipt_month_label(value: str) -> str:
     except (TypeError, ValueError):
         return "Unknown Month"
     return parsed.strftime("%B %Y")
-
-
-def _payment_method_label(value: str) -> str:
-    return {
-        "zelle": "Zelle",
-        "check": "Check",
-        "cash": "Cash",
-        "ach": "ACH",
-        "card": "Card",
-        "other": "Other",
-    }.get(str(value or ""), str(value or "").title())
 
 
 def _audit(conn: sqlite3.Connection, receipt_id: str, action: str, details: dict[str, Any]) -> None:

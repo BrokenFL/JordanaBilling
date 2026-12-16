@@ -437,6 +437,7 @@ CREATE TABLE IF NOT EXISTS people (
   last_name TEXT,
   preferred_name TEXT,
   use_dr_on_invoices INTEGER NOT NULL DEFAULT 0,
+  invoice_service_code TEXT,
   person_code TEXT UNIQUE,
   billing_email TEXT,
   billing_phone TEXT,
@@ -674,6 +675,8 @@ CREATE TABLE IF NOT EXISTS client_rates (
 
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
+  invoice_service_code TEXT,
+  service_code_client_id TEXT,
   candidate_id TEXT NOT NULL REFERENCES calendar_event_candidates(id),
   source_event_candidate_id TEXT,
   client_id TEXT REFERENCES clients(id),
@@ -1870,6 +1873,19 @@ def _apply_migration_027(conn: sqlite3.Connection) -> None:
         })
 
 
+MIGRATION_028_PRINT_PREFERENCES = "028_print_preferences"
+
+
+def _apply_migration_028(conn: sqlite3.Connection) -> None:
+    for table in ("people", "sessions"):
+        add_columns(conn, table, {"invoice_service_code": "TEXT"})
+    add_columns(conn, "sessions", {"service_code_client_id": "TEXT"})
+    conn.execute("""CREATE TABLE IF NOT EXISTS invoice_delivery_events (
+        event_id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL REFERENCES invoices(invoice_id),
+        sent_on TEXT, method TEXT NOT NULL, created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS delivery_by_invoice ON invoice_delivery_events(invoice_id)")
+
+
 MIGRATIONS: list[tuple[str, object]] = [
     (CURRENT_SCHEMA_VERSION, _apply_migration_001),
     (MIGRATION_002_MONTHLY_INVOICE_IDENTITY, _apply_migration_002),
@@ -1898,6 +1914,7 @@ MIGRATIONS: list[tuple[str, object]] = [
     (MIGRATION_025_HISTORICAL_REVIEW, _apply_migration_025),
     (MIGRATION_026_CORRECTED_RECEIPTS, _apply_migration_026),
     (MIGRATION_027_PAYER_CREDITS, _apply_migration_027),
+    (MIGRATION_028_PRINT_PREFERENCES, _apply_migration_028),
 ]
 
 
@@ -1995,6 +2012,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     migrate_phase2_columns(conn)
     seed_service_catalog(conn)
+    _apply_migration_028(conn)
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations (migration_id, applied_at) VALUES (?, ?)",
         (CURRENT_SCHEMA_VERSION, now_iso()),

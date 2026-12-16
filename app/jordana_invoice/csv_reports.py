@@ -145,7 +145,12 @@ def build_session_rows(conn: sqlite3.Connection, year: int) -> list[dict[str, ob
           s.is_evening,
           s.is_weekend,
           s.suggested_rate_cents,
-          s.approved_rate_cents,
+          COALESCE(s.rate_cents_snapshot,s.approved_rate_cents) AS approved_rate_cents,
+          (SELECT COALESCE(SUM(max(0,li.line_amount_cents-COALESCE((
+              SELECT SUM(a.amount_cents) FROM payment_allocations a JOIN payments p USING(payment_id)
+              WHERE a.invoice_line_item_id=li.invoice_line_item_id AND a.status='active' AND p.status='posted'
+          ),0))),0) FROM invoice_line_items li JOIN invoices i USING(invoice_id)
+           WHERE li.source_session_id=s.id AND i.status='finalized') AS open_cents,
           s.approved_rate_source,
           s.rate_source,
           s.payment_status,
@@ -187,6 +192,7 @@ def build_session_rows(conn: sqlite3.Connection, year: int) -> list[dict[str, ob
         output.append(
             {
                 "id": row["id"],
+                "outstanding_amount": cents_to_dollars(row["open_cents"]),
                 "session_date": row["session_date"] or (row["start_at"] or "")[:10],
                 "start_time": start_time(row["start_at"]),
                 "raw_calendar_title": row["raw_calendar_title"] or "",
@@ -241,13 +247,13 @@ def build_summary_rows(
             str(row["session_date"]),
         )
         approved_rate = money_to_float(row["approved_rate"])
-        if approved_rate:
+        if approved_rate and row.get("review_status","approved") == "approved":
             grouped[code]["billed_amount"] = f"{money_to_float(grouped[code]['billed_amount']) + approved_rate:.2f}"
             ps = normalize_payment_status(row["payment_status"])
             if ps == "paid_at_session":
                 grouped[code]["paid_at_session_amount"] = f"{money_to_float(grouped[code]['paid_at_session_amount']) + approved_rate:.2f}"
-            else:
-                grouped[code]["unpaid_amount"] = f"{money_to_float(grouped[code]['unpaid_amount']) + approved_rate:.2f}"
+            outstanding = money_to_float(row.get("outstanding_amount") or "0.00")
+            grouped[code]["unpaid_amount"] = f"{money_to_float(grouped[code]['unpaid_amount']) + outstanding:.2f}"
     return [grouped[key] for key in sorted(grouped)]
 
 
@@ -287,6 +293,17 @@ def session_ledger_status(conn: sqlite3.Connection, session_id: str, rate_cents:
         (session_id,),
     ).fetchall()
     active = next((row for row in rows if row["status"] != "void"), None)
+    if active is None or active["status"] == "draft":
+        paid = conn.execute("""SELECT COALESCE(SUM(a.amount_cents),0)
+                  FROM payment_allocations a JOIN payments p USING(payment_id)
+                  LEFT JOIN invoice_line_items l USING(invoice_line_item_id)
+                  LEFT JOIN invoices i USING(invoice_id)
+                  WHERE a.session_id=? AND a.status='active' AND p.status='posted'
+                    AND (a.invoice_line_item_id IS NULL OR i.status IN ('draft','finalized'))""",
+                    (session_id,)).fetchone()[0]
+        if paid > 0:
+            return {"invoice_status":"Draft" if active else "Not Invoiced",
+                    "payment_status":"Paid" if paid>=rate_cents else "Partially Paid"}
     if active is None:
         if rows:
             return {"invoice_status": "Voided", "payment_status": "Not Invoiced"}
@@ -454,7 +471,7 @@ _REPORT_TYPE_METADATA: list[dict[str, object]] = [
     {
         "type": "summary",
         "display_name": "Client Summary",
-        "description": "Account-level summary with session counts, billed totals, and paid-at-session vs unpaid amounts. Finalized invoice totals are separate from session payment status.",
+        "description": "Session counts, approved fees, fees paid at the visit and open balances on finalized invoices.",
         "year_required": True,
     },
     {

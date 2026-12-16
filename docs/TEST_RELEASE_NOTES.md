@@ -1,3 +1,19 @@
+# Jordana Billing v0.1.0-test.48
+
+Controlled beta, package version `0.1.0.post48`.
+
+## What’s new
+
+- Review still opens first. In **Earnings & Reports**, see year-to-date totals, compare two months or years, and open the visits and payments behind each number.
+- **Bill to** remembers saved payers. Choose Self pay or a saved payer for each visit.
+- In **Clients**, an optional invoice service code replaces the standard wording for future individual visits. You can change it for one visit in Review.
+- Invoices and receipts show **Total Due**, **Amount Paid**, the balance and any credit for future visits. **Print Updated Layout** uses the original saved details.
+- Find an invoice by number, client or payer. Mark it sent after you deliver it. Payments separates money received from credit applied.
+- To combine duplicate clients, open the duplicate, select **Merge duplicate clients** and check the record to keep. A merge has no one-click undo.
+- Calendar recovery is now in **Settings → Support and recovery**.
+
+Use **Check for Updates → Update and restart** in the installed app.
+
 # Jordana Billing v0.1.0-test.47
 
 Controlled beta, package version `0.1.0.post47`.

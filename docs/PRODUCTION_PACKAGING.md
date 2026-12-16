@@ -20,12 +20,12 @@ duplicate-launch result, reinstall result, and remaining failure scenarios must
 still be recorded in `docs/TEST_MAC_ACCEPTANCE.md` before final production
 handoff.
 
-### Current Test Build Target — v0.1.0-test.47
+### Current Test Build Target — v0.1.0-test.48
 
 This is a controlled pilot/test release, not a final production release.
 
-- **Release label:** v0.1.0-test.47
-- **Python package/application version:** 0.1.0.post47
+- **Release label:** v0.1.0-test.48
+- **Python package/application version:** 0.1.0.post48
 - **DMG:** recorded in the GitHub release and the artifact `release_manifest.json`
 - **Manifest commit:** recorded in the GitHub release and the artifact `release_manifest.json`
 - **source_tree_dirty:** false
@@ -36,11 +36,15 @@ This is a controlled pilot/test release, not a final production release.
 - **hdiutil verify:** required before publication
 - **Private-file scan:** no `.env`, SQLite, or PDF files found
 - **contains_private_data:** false
-- **Wheelhouse includes:** exact `jordana_invoice-0.1.0.post47` wheel plus pinned production dependencies
+- **Wheelhouse includes:** exact `jordana_invoice-0.1.0.post48` wheel plus pinned production dependencies
 - **Local browser smoke:** required before publication
 - **Unit tests:** required before publication
 - **Temporary-DB acceptance test:** required before publication (operational database untouched)
 - **Privacy and Git safety checks:** required before publication
+
+Test.48 adds earnings comparisons, saved payer choices, service codes, duplicate
+client checks, sent dates and updated print layouts. Advanced calendar recovery
+is now in Settings under Support and recovery.
 
 Test.47 simplifies Month End, moves calendar recovery there, adds payer credits,
 supports printing an individual paid visit and provides service period menus.
@@ -559,3 +563,29 @@ The authoritative release artifact is the DMG. Safari does not expand it into
 a release folder and move the original artifact to Trash the way it can with
 ZIP downloads. Verify the `.dmg.sha256` file against the downloaded `.dmg` from
 the same folder.
+
+### Optional workflow controls after Test.47
+
+To withdraw an optional feature, supply a comma-separated list in the local
+process environment variable `JORDANA_DISABLED_FEATURES`, restart the app and
+reopen Review. For example, `JORDANA_DISABLED_FEATURES=earnings,merge` leaves
+the annual exports in Reports and removes the merge workflow. Remove a name
+and restart to restore that feature. No client-facing settings screen is needed.
+
+| Name | Effect when disabled |
+| --- | --- |
+| earnings | Hides the earnings view and disables its report endpoint |
+| merge | Removes merge and similar-name prompts and blocks new merges |
+| service_codes | Hides service code controls and stops applying defaults to new approvals |
+| copies | Hides and disables updated-layout copies while preserving original documents |
+| delivery | Hides manual sent tracking and stops new sent events |
+| statements | Hides and disables the payer activity view |
+| saved_payers | Hides saved payer shortcuts in Review while retaining the relationships |
+
+Other interface changes can be revised in a subsequent build. Migration
+`028_print_preferences` is additive. Leave its columns, event table and migration
+history in place. Never replace the live database to withdraw a feature.
+Turning off a feature cannot reverse a confirmed merge, change an approved
+charge, or rewrite an issued document. The app installer restores the previous
+bundle on failed installation verification. A successful install removes that
+temporary copy.

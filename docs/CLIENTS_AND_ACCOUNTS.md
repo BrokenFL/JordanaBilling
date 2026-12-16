@@ -456,9 +456,9 @@ All active people appear in client/person search because the current schema does
 Searchable multi-select of existing active people via `/api/people`. Selected clients appear as removable chips. At least one selection is required. Selected clients are omitted from search results (not shown as actionable rows); removing a chip restores that client to search.
 
 Defaults:
-- No automatic preselection for any payer type (client, person, or organization)
-- Session Review participants are not auto-preselected; they remain selectable via search
-- Changing payer type clears all covered-client selections to prevent stale state
+- The standalone directory asks for covered clients and clears those manual choices on a change of payer type.
+- Add payer from a client or a visit with confirmed participants skips this step and displays the known clients for confirmation.
+
 - Navigating Back and Forward preserves existing selections
 
 **Step 3 — Review and save**
@@ -711,33 +711,11 @@ When Jordana selects "Change payer or shared billing" from a Session Review cand
 
 The existing `sessionStorage` and URL/hash behavior is preserved. No second return-context system is introduced.
 
-#### Step 1: Payer Suggestion
+#### Add payer from a client or visit
 
-When launched from Session Review, the wizard suggests the current effective invoice recipient:
+The first step asks who receives invoices for the named client or confirmed participants. The second step displays both the recipient and the covered clients. Back and a change of payer type preserve the original clients. Unresolved names never establish coverage. Starting in the standalone directory still requires selecting the covered clients.
 
-**Priority:**
-1. Current session billing party
-2. Current account default billing party
-3. Current bill-to person
-4. No suggestion
-
-**Mapping:**
-- Person-linked billing party whose person is a current session participant → select "A client"
-- Person-linked billing party whose person is not among participants → select "Another person"
-- Organization billing party → select "An organization"
-
-The suggestion is shown as selected, but Jordana can change it. No new payer record is created from a suggestion. If the referenced record is inactive or missing, no suggestion is shown.
-
-#### Step 2: Covered Client Selection
-
-When the return context contains confirmed session participants:
-
-- No participants are auto-preselected under Pays for
-- Session participants remain selectable via the search input
-- Unresolved participant names are not silently converted into people
-- Jordana must explicitly select which clients the payer covers
-- Changing payer type clears all covered-client selections to prevent stale state
-- Selected clients are omitted from search results; removing a chip restores the client to search
+Session Review offers Self pay for a single client and buttons for saved relationships covering all confirmed participants. The client record distinguishes the client's own invoice details, saved relationships and visit history.
 
 #### Saving and Attaching
 
@@ -750,8 +728,7 @@ The attachment payload includes:
 - `participants` — confirmed session participants with person IDs
 - `account_id` — from setup response
 - `billing_party_id` — from setup response
-- `default_billing_party_id` — from setup response
-- `primary_person_id` — first primary participant
+- `use_saved_relationship` set to true so the server rechecks active coverage without changing membership or the default payer
 
 **Not changed by attachment:**
 - Duration, service/session type, time category, rate

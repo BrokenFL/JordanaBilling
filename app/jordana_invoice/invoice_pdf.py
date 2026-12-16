@@ -943,9 +943,10 @@ def _build_pdf_footer(
     def para(text: str, style=body_style):
         return Paragraph(text, style)
 
-    summary = render.get("account_summary")
+    summary = render.get("account_summary") or {}
+    payment = render.get("payment_summary")
 
-    if summary and (summary.get("prior_unpaid_balance_cents") or summary.get("current_invoice_paid_cents") or summary.get("available_credit_cents")):
+    if payment or summary.get("prior_unpaid_balance_cents") or summary.get("current_invoice_paid_cents") or summary.get("available_credit_cents"):
         summary_label_style = ParagraphStyle(
             "SummaryLabel",
             parent=body_style,
@@ -978,7 +979,7 @@ def _build_pdf_footer(
 
         has_prior = summary.get("prior_unpaid_balance_cents", 0) > 0
         from .invoice_rendering import invoice_summary_rows
-        rows_data = invoice_summary_rows(summary)
+        rows_data = payment["rows"] if payment else invoice_summary_rows(summary)
 
         summary_rows = []
         span_cmds = []
@@ -990,11 +991,30 @@ def _build_pdf_footer(
             span_cmds.append(("SPAN", (0, i), (3, i)))
 
         total_row_idx = len(summary_rows)
-        summary_rows.append([
-            para("PAID IN FULL" if render.get("suppress_payment_instructions") else "TOTAL AMOUNT DUE", total_due_label_style), "", "", "",
-            para(summary["total_amount_due_display"], total_due_amount_style),
-        ])
-        span_cmds.append(("SPAN", (0, total_row_idx), (3, total_row_idx)))
+        if payment:
+            note_style = ParagraphStyle("PaymentNote", parent=body_style, fontName="Times-Italic",
+                                        alignment=TA_LEFT, textColor=colors.HexColor("#395977"))
+            summary_rows.append([
+                para(_escape(payment["note"]), note_style), "",
+                para("Balance Due", total_due_label_style), "",
+                para(payment["balance_display"], total_due_amount_style),
+            ])
+            span_cmds.extend([("SPAN", (0, total_row_idx), (1, total_row_idx)),
+                              ("SPAN", (2, total_row_idx), (3, total_row_idx))])
+            if payment["credit_display"]:
+                credit_style = ParagraphStyle("HeldCredit", parent=summary_amount_style,
+                                              fontName="Times-Bold", textColor=colors.HexColor("#126353"))
+                summary_rows.append([para("Credit for Future Visits", credit_style), "", "", "",
+                                     para(payment["credit_display"], credit_style)])
+                span_cmds.extend([("SPAN", (0, -1), (3, -1)),
+                                  ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EFF7F4")),
+                                  ("LINEBELOW", (0, -1), (-1, -1), 0.55, colors.HexColor("#A6C8BE"))])
+        else:
+            summary_rows.append([
+                para("PAID IN FULL" if render.get("suppress_payment_instructions") else "TOTAL AMOUNT DUE", total_due_label_style), "", "", "",
+                para(summary["total_amount_due_display"], total_due_amount_style),
+            ])
+            span_cmds.append(("SPAN", (0, total_row_idx), (3, total_row_idx)))
 
         summary_table_style = TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1011,7 +1031,8 @@ def _build_pdf_footer(
         summary_table_style.add("TOPPADDING", (0, total_row_idx), (-1, total_row_idx), 8)
         summary_table_style.add("BOTTOMPADDING", (0, total_row_idx), (-1, total_row_idx), 4)
 
-        footer_table = Table(summary_rows, colWidths=TABLE_COLUMN_WIDTHS, hAlign="LEFT", style=summary_table_style)
+        widths = [100, 145, 130, 83, 82] if payment else TABLE_COLUMN_WIDTHS
+        footer_table = Table(summary_rows, colWidths=widths, hAlign="LEFT", style=summary_table_style)
 
         prior_list = summary.get("prior_invoices") or []
         prior_flowables = []

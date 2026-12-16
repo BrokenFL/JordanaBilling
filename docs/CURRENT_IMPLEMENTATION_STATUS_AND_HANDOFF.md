@@ -2,6 +2,13 @@
 
 This document supersedes older uploaded handoffs and stale repository notes. Newer repository code, schema, migrations, tests, and explicit decisions remain authoritative.
 
+## Test.48 — Earnings and billing workflow
+
+Review remains the opening screen. The [update guide](TEST_RELEASE_NOTES.md)
+covers reporting, saved payers, duplicate clients, service codes and print copies.
+Migration 028 is additive. [Packaging](PRODUCTION_PACKAGING.md) lists the
+per-feature switches. Calendar recovery is now in Settings under Support and recovery.
+
 ## Test.47 — Month End and payments
 
 See [the update guide](TEST_RELEASE_NOTES.md) for the five workflow changes. The

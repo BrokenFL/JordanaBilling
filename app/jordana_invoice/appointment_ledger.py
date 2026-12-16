@@ -98,6 +98,9 @@ def list_appointment_ledger_rows(
           s.approved_rate_cents,
           s.suggested_rate_cents,
           {payment_status_sql()} AS payment_status,
+          {settlement_sql()} AS settlement,
+          (SELECT i.invoice_id FROM invoices i JOIN invoice_line_items l USING(invoice_id)
+            WHERE l.source_session_id=s.id AND i.status='finalized' LIMIT 1) AS invoice_id,
           COALESCE(s.review_status, c.review_status, 'needs_review') AS review_status,
           COALESCE(s.appointment_status, c.appointment_status, 'unresolved') AS appointment_status,
           c.classification,
@@ -183,7 +186,10 @@ def ledger_where(filters: LedgerFilters) -> tuple[str, list[Any]]:
             clauses.append("COALESCE(s.review_status, c.review_status, 'needs_review') = ?")
             params.append(filters.review_status)
     if filters.payment_status:
-        clauses.append(f"{payment_status_sql()} = ?")
+        if filters.payment_status in ("unpaid","settled","partial","draft","pending","unbilled","waived","excluded"):
+            clauses.append(f"{settlement_sql()} = ?")
+        else:
+            clauses.append(f"{payment_status_sql()} = ?")
         params.append(filters.payment_status)
     if filters.archive_status == "active":
         clauses.append("c.sessions_archived_at IS NULL")
@@ -208,6 +214,9 @@ def date_bounds(date_range: str, today: date | None) -> tuple[date | None, date 
         previous_end = this_month
         previous_start = (this_month - timedelta(days=1)).replace(day=1)
         return previous_start, previous_end
+    if len(date_range) == 7 and date_range[4:5] == "-":
+        start = date.fromisoformat(date_range+"-01")
+        return start, next_month(start)
     if date_range == "all":
         return None, None
     raise ValueError(f"Unsupported date range: {date_range}")
@@ -217,6 +226,29 @@ def next_month(value: date) -> date:
     if value.month == 12:
         return date(value.year + 1, 1, 1)
     return date(value.year, value.month + 1, 1)
+
+
+def settlement_sql() -> str:
+    """The visit's original payment choice is distinct from its current balance."""
+    return """CASE
+        WHEN s.review_status='excluded' OR s.billable_status IN ('excluded','nonbillable') THEN 'excluded'
+        WHEN s.id IS NULL OR s.review_status IS NOT 'approved' THEN 'pending'
+        WHEN s.billing_treatment='waived' THEN 'waived'
+        ELSE COALESCE((
+            SELECT CASE WHEN l.line_amount_cents=0 THEN 'waived'
+                    WHEN coalesce(sum(CASE WHEN p.status='posted' THEN a.amount_cents END),0)>=l.line_amount_cents THEN 'settled'
+                    WHEN i.status='draft' THEN 'draft'
+                    WHEN sum(CASE WHEN p.status='posted' THEN a.amount_cents ELSE 0 END)>0 THEN 'partial'
+                    ELSE 'unpaid' END
+            FROM invoice_line_items l JOIN invoices i USING(invoice_id)
+            LEFT JOIN payment_allocations a ON a.invoice_line_item_id=l.invoice_line_item_id AND a.status='active'
+            LEFT JOIN payments p ON p.payment_id=a.payment_id
+            WHERE l.source_session_id=s.id AND i.status IN ('draft','finalized')
+            GROUP BY l.invoice_line_item_id ORDER BY i.status DESC LIMIT 1
+        ), CASE WHEN EXISTS(SELECT 1 FROM payment_allocations a JOIN payments p USING(payment_id)
+                    WHERE a.session_id=s.id AND p.status='posted' AND a.status='active'
+                    GROUP BY a.session_id HAVING SUM(a.amount_cents)>=COALESCE(s.rate_cents_snapshot,s.approved_rate_cents))
+                THEN 'settled' ELSE 'unbilled' END) END"""
 
 
 def payment_status_sql() -> str:
@@ -248,6 +280,8 @@ def ledger_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         ),
         "rate": cents_to_dollars(first_rate_cents(row)),
         "payment_status": row["payment_status"] or "unresolved",
+        "settlement": row["settlement"],
+        "invoice_id": row["invoice_id"],
         "review_status": row["review_status"] or "needs_review",
         "appointment_status": row["appointment_status"] or "unresolved",
         "classification": row["classification"] or "",

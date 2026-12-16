@@ -89,6 +89,11 @@ class CreditTests(unittest.TestCase):
         self.assertEqual(get_financial_summary(self.conn, "2026-05")["payments_received_for_month_cents"], 0)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0], 1)
         self.assertEqual(get_financial_summary(self.conn, "2026-05")["payments_applied_cents"], 5000)
+        late = preview_payment_receipt(self.conn, pid)["snapshot"]["payment_summary"]
+        self.assertEqual(dict(late["rows"]), {"Total Due": "$150.00", "Amount Paid": "$200.00",
+                                              "Credit Applied to Later Visits": "$50.00"})
+        self.assertEqual(late["credit_display"], "")
+        self.assertEqual(late["balance_display"], "$0.00")
         invoices.void_invoice(self.conn, next_id, "Fictional correction")
         self.assertEqual(self.available(), 5000)
 
@@ -123,6 +128,20 @@ class CreditTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM payment_allocations").fetchone()[0], 0)
         self.assertEqual(invoices.get_invoice(self.conn, draft)["invoice"]["status"], "draft")
 
+    def test_paid_and_unpaid_visits_do_not_double_count_same_invoice_overpayment(self):
+        self.credit(2500)
+        draft = self.approve("2026-05-09")
+        self.assertEqual(self.approve("2026-05-11", "200.00", 5000), draft)
+        preview = invoices.preview_finalization(self.conn, draft)["render_model"]["payment_summary"]
+        self.assertEqual(dict(preview["rows"]), {"Current Charges": "$300.00",
+                         "Previous Credit Applied": "-$25.00", "Total Due": "$275.00", "Amount Paid": "$200.00"})
+        self.assertEqual(preview["balance_display"], "$75.00")
+        self.assertEqual(preview["credit_display"], "")
+        self.assertEqual(self.available(), 7500)
+        final = self.finalize(draft)
+        self.assertEqual(final["render_model"]["payment_summary"], preview)
+        self.assertEqual(self.available(), 0)
+
     def test_print_single_visit_retry_and_mixed_month(self):
         original = self.approve("2026-05-09")
         self.assertEqual(self.approve("2026-05-11", "200.00", 5000), original)
@@ -138,7 +157,9 @@ class CreditTests(unittest.TestCase):
         final = response["payload"]
         self.assertEqual(len(final["lines"]), 1)
         self.assertEqual(final["invoice"]["balance_cents"], 0)
-        self.assertIn("PAID IN FULL", self.document(final))
+        self.assertIn("Paid in full by Cash", self.document(final))
+        self.assertIn("Total Due $150.00 Amount Paid $200.00", " ".join(self.document(final).split()))
+        self.assertIn("Balance Due $0.00 Credit for Future Visits $50.00", " ".join(self.document(final).split()))
         self.assertNotIn("Please make checks", self.document(final))
         self.assertEqual(self.post(action, confirmed=True)["payload"]["invoice"]["invoice_id"],
                          final["invoice"]["invoice_id"])

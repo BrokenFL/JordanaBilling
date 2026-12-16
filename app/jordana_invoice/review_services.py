@@ -368,7 +368,7 @@ def eligible_bill_to_options(
     selected_billing_party_id: str | None = None,
 ) -> list[dict[str, Any]]:
     person_ids = sorted({p.get("person_id") for p in participants if p.get("person_id")})
-    if not person_ids:
+    if not person_ids or any(not p.get("person_id") for p in participants):
         return []
     placeholders = ",".join("?" for _ in person_ids)
     rows = conn.execute(
@@ -384,19 +384,24 @@ def eligible_bill_to_options(
         FROM account_members am
         JOIN client_accounts ca ON ca.account_id = am.account_id
         JOIN billing_parties bp ON bp.billing_party_id = ca.default_billing_party_id
+        JOIN people client ON client.person_id=am.person_id AND client.active=1
+        LEFT JOIN people payer ON payer.person_id=bp.person_id
         WHERE am.person_id IN ({placeholders})
           AND ca.active = 1
           AND bp.active = 1
+          AND (bp.billing_party_type != 'person' OR bp.person_id IS NULL OR payer.active=1)
           AND ca.default_billing_party_id IS NOT NULL
-        ORDER BY bp.billing_party_type, bp.billing_name
+        GROUP BY ca.account_id
+        HAVING COUNT(DISTINCT am.person_id) = ?
+        ORDER BY bp.billing_party_type, bp.billing_name, ca.account_name, ca.account_id
         """,
-        tuple(person_ids),
+        (*person_ids, len(person_ids)),
     ).fetchall()
     options: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in rows:
         party_id = row["billing_party_id"]
-        if not party_id or party_id in seen:
+        if not party_id:
             continue
         seen.add(party_id)
         options.append({
@@ -418,7 +423,7 @@ def eligible_bill_to_options(
             """
             SELECT billing_party_id, billing_name
             FROM billing_parties
-            WHERE person_id = ? AND active = 1
+            WHERE person_id = ? AND active = 1 AND billing_party_type = 'person'
             ORDER BY updated_at DESC
             LIMIT 1
             """,
@@ -790,11 +795,13 @@ def get_review_candidate(conn: sqlite3.Connection, candidate_id: str) -> dict[st
         display_participants = proposed_participants_from_candidate(conn, row)
     readiness = review_readiness(conn, row, display_participants)
     effective_billing_party = get_billing_party(conn, readiness["effective_billing_party_id"])
+    from .billing_options import client_code
     saved_billing_party = get_billing_party(conn, row["billing_party_id"])
     active_billing_party = saved_billing_party or effective_billing_party
     return {
         "session": {**dict(row), "authority_score": readiness["authority_score"], "authority_reasons": readiness["authority_reasons"]},
         "participants": display_participants,
+        "default_service_code": client_code(conn, display_participants),
         "account": get_account(conn, row["account_id"]),
         "account_members": get_account_members(conn, row["account_id"]),
         "billing_party": active_billing_party,
@@ -1395,6 +1402,9 @@ def approve_candidate(conn: sqlite3.Connection, candidate_id: str, payload: dict
             raise ValueError("Cannot approve until required fields are complete: " + ", ".join(unresolved))
             
         now = now_iso()
+        from .billing_options import approved_code
+        code = approved_code(conn, dict(session), get_session_participants(conn, session["id"]), payload)
+        conn.execute("UPDATE sessions SET invoice_service_code=?,service_code_client_id=NULL WHERE id=?", (code or None,session["id"]))
         service = learn_service(conn, session["service_mode"] or "other", increment_usage=True)
         conn.execute(
             """
@@ -1519,6 +1529,25 @@ def save_relationship_section(conn: sqlite3.Connection, candidate_id: str, paylo
     now = now_iso()
     account_id = payload.get("account_id") or None
     participants = payload.get("participants", [])
+    if payload.get("use_saved_relationship"):
+        # A payer switch must never add people to a relationship, replace the
+        # session participants, or change the relationship's default payer.
+        current = get_session_participants(conn, session["id"])
+        party_id = payload.get("billing_party_id")
+        if (session["review_status"] == "excluded" or not account_id or not party_id
+                or not all(isinstance(p.get("person_id"), str) for p in participants)
+                or {p.get("person_id") for p in current} != {p.get("person_id") for p in participants}
+                or not any(option["account_id"] == account_id and option["billing_party_id"] == party_id
+                           for option in eligible_bill_to_options(conn, current))):
+            raise ValueError("This payer is no longer available for these clients. Reopen the visit and check Bill To.")
+        conn.execute("UPDATE sessions SET account_id=?, billing_party_id=?, updated_at=? WHERE id=?",
+                     (account_id, party_id, now, session["id"]))
+        refresh_candidate_suggestions(conn, candidate_id)
+        record_audit(conn, "session", session["id"], "saved_payer_selected",
+                     {"account_id": account_id, "billing_party_id": party_id})
+        conn.commit()
+        refresh_reports_after_commit(conn)
+        return get_review_candidate(conn, candidate_id)
     if "participants" in payload and not participants:
         raise ValueError("Add or select at least one client before confirming Client(s).")
     primary_person_id = payload.get("primary_person_id")
@@ -1764,6 +1793,14 @@ def save_session_draft(conn: sqlite3.Connection, candidate_id: str, payload: dic
             session["id"],
         ),
     )
+    if "visit_service_code" in payload and session["review_status"] not in ("approved","excluded"):
+        from .billing_options import approved_code
+        participants = get_session_participants(conn, session["id"])
+        values = dict(session, appointment_status=appointment_status, billing_session_type=billing_session_type)
+        code = approved_code(conn, values, participants, payload)
+        owner = participants[0]["person_id"] if len(participants)==1 and appointment_status=="completed" and billing_session_type!="custom" else None
+        conn.execute("UPDATE sessions SET invoice_service_code=?,service_code_client_id=? WHERE id=?",
+                     (code if owner else None,owner,session["id"]))
     maybe_save_rate_scope(conn, session, payload, approved_rate_cents)
     refresh_candidate_suggestions(conn, candidate_id, preserve_approved_rate=True)
     record_audit(conn, "session", session["id"], "session_draft_saved", {"payload": safe_payload(payload)})
@@ -3143,6 +3180,11 @@ def update_person(conn: sqlite3.Connection, person_id: str, data: dict[str, Any]
                 now, person_id,
             ),
         )
+        if "invoice_service_code" in data:
+            from .billing_options import service_code, enabled
+            if enabled("service_codes"):
+                conn.execute("UPDATE people SET invoice_service_code=? WHERE person_id=?",
+                             (service_code(data["invoice_service_code"]) or None,person_id))
         if old_name != display_name:
             upsert_calendar_alias(
                 conn, raw_alias=old_name, person_id=person_id,
@@ -3201,6 +3243,7 @@ def similar_people(conn: sqlite3.Connection, name: str) -> list[dict[str, Any]]:
           AND (
             lower(display_name) = ?
             OR lower(first_name) = ?
+            OR (lower(last_name) = ? AND lower(first_name) LIKE ?)
             OR lower(display_name) LIKE ?
             OR person_id IN (
               SELECT person_id FROM calendar_aliases
@@ -3210,7 +3253,7 @@ def similar_people(conn: sqlite3.Connection, name: str) -> list[dict[str, Any]]:
         ORDER BY CASE WHEN lower(display_name) = ? THEN 0 ELSE 1 END, display_name
         LIMIT 10
         """,
-        (text(name).lower(), first, f"{first}%", f"{first}%", text(name).lower()),
+        (text(name).lower(), first, tokens[-1], f"{first[0]}%", f"{first}%", f"{first}%", text(name).lower()),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -3280,11 +3323,54 @@ def _refresh_person_draft_invoice_names(
         )
 
 
+def merge_preview(conn, survivor_id, duplicate_id):
+    from .payment_services import client_account_summary
+    from .billing_options import enabled
+    if not enabled("merge"):
+        raise ValueError("Client merging is off.")
+    if survivor_id == duplicate_id:
+        raise ValueError("Choose two different clients.")
+    records = []
+    for pid in (survivor_id, duplicate_id):
+        item = get_person_record(conn, pid)
+        person = item["person"]
+        if not person["active"] or person["merged_into_person_id"]:
+            raise ValueError("Choose two active client records.")
+        count = conn.execute("SELECT COUNT(DISTINCT session_id) FROM session_participants WHERE person_id=?", (pid,)).fetchone()[0]
+        payments = conn.execute("""SELECT COUNT(*) FROM payments p JOIN billing_parties b USING(billing_party_id)
+                       WHERE b.person_id=? AND b.billing_party_type='person' AND p.status='posted'""",(pid,)).fetchone()[0]
+        records.append(dict(name=person["display_name"], code=person["person_code"], visits=count,
+                       service=person["invoice_service_code"] or "", invoices=len(item["invoices"]), payments=payments,
+                       groups=[r["account_name"] for r in item["accounts"]],
+                       rates=[r["amount_cents"] for r in item["active_rate_exceptions"]+item["joint_rate_exceptions"]],
+                       **client_account_summary(conn,pid)))
+    keep, other = records
+    blockers = []
+    if keep["service"] and other["service"] and keep["service"]!=other["service"]:
+        blockers.append("The service codes differ. Check the client profiles and clear the outdated code first.")
+    if conn.execute("""SELECT 1 FROM rate_rules a JOIN rate_rules b ON a.billing_session_type=b.billing_session_type
+              AND a.duration_minutes=b.duration_minutes AND a.time_category=b.time_category
+              AND a.appointment_status=b.appointment_status
+              WHERE a.active=1 AND b.active=1 AND a.person_id=? AND b.person_id=? AND a.amount_cents!=b.amount_cents
+              AND COALESCE(a.effective_through,'9999-12-31')>=b.effective_from
+              AND COALESCE(b.effective_through,'9999-12-31')>=a.effective_from LIMIT 1""",
+                    (survivor_id,duplicate_id)).fetchone():
+        blockers.append("The records have conflicting active rates. Resolve them in Rate Card first.")
+    if conn.execute("""SELECT 1 FROM session_participants a JOIN session_participants b USING(session_id)
+                      WHERE a.person_id=? AND b.person_id=? LIMIT 1""",(survivor_id,duplicate_id)).fetchone():
+        blockers.append("These clients appear together on a visit. Review that visit before combining them.")
+    import hashlib
+    import json
+    token = hashlib.sha256(json.dumps([survivor_id,duplicate_id,records,blockers],sort_keys=True).encode()).hexdigest()
+    return {"records":records,"blockers":blockers,"preview_token":token}
+
+
 def merge_people(
     conn: sqlite3.Connection,
     survivor_person_id: str,
     duplicate_person_id: str,
     reason: str = "",
+    *, preview_token: str | None = None,
 ) -> dict[str, Any]:
     init_db(conn)
     if survivor_person_id == duplicate_person_id:
@@ -3293,9 +3379,24 @@ def merge_people(
     duplicate = conn.execute("SELECT * FROM people WHERE person_id = ?", (duplicate_person_id,)).fetchone()
     if not survivor or not duplicate:
         raise ValueError("Both people must exist before merging.")
+    from .db import _get_db_path_from_conn, is_operational_db_path
+    from .backups import create_verified_backup
+    check = merge_preview(conn, survivor_person_id, duplicate_person_id)
+    if preview_token is not None and preview_token != check["preview_token"]:
+        raise ValueError("Client records changed. Review them again before merging.")
+    if check["blockers"]:
+        raise ValueError(check["blockers"][0])
+    db_path = _get_db_path_from_conn(conn)
+    if db_path and is_operational_db_path(db_path):
+        create_verified_backup(db_path, reason="before-client-merge", protected=True, run_retention=False)
     now = now_iso()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if merge_preview(conn, survivor_person_id, duplicate_person_id) != check:
+            raise ValueError("Client records changed. Review them again before merging.")
+        conn.execute("""UPDATE people SET invoice_service_code=COALESCE(NULLIF(invoice_service_code,''),
+                      (SELECT invoice_service_code FROM people WHERE person_id=?)) WHERE person_id=?""",
+                     (duplicate_person_id,survivor_person_id))
         duplicate_sessions = conn.execute(
             "SELECT * FROM session_participants WHERE person_id = ?",
             (duplicate_person_id,),
@@ -4635,7 +4736,7 @@ def billing_party_for_person(conn: sqlite3.Connection, person_id: str, *, commit
         """
         SELECT billing_party_id
         FROM billing_parties
-        WHERE person_id = ? AND active = 1
+        WHERE person_id = ? AND active = 1 AND billing_party_type = 'person'
         ORDER BY updated_at DESC
         LIMIT 1
         """,
@@ -6338,7 +6439,7 @@ def record_audit(conn: sqlite3.Connection, entity_type: str, entity_id: str, act
 
 
 def safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    blocked = {"api_key", "password", "secret", "token"}
+    blocked = {"api_key", "password", "secret", "token", "code_default", "visit_service_code", "invoice_service_code"}
     return {key: value for key, value in payload.items() if key.lower() not in blocked}
 
 

@@ -344,6 +344,7 @@ def build_invoice_render_model(
         held = int(account_summary.get("available_credit_cents") or 0)
         paid = int(account_summary.get("current_invoice_paid_cents") or 0)
         summary_model = {
+            "payment_details": account_summary.get("payment_details"),
             "credit_applied_cents": credit,
             "available_credit_cents": held,
             "credit_applied_display": money(credit),
@@ -408,9 +409,81 @@ def build_invoice_render_model(
         "total_label": str(invoice.get("total_label_snapshot") or profile.get("invoice_total_label") or "TOTAL DUE"),
         "total_display": money(invoice.get("total_cents")),
         "account_summary": summary_model,
+        "payment_summary": _invoice_payment_summary(summary_model),
         "insurance_coding": insurance_coding,
         "cancellation_policy": cancellation_policy,
     }
+
+
+def payment_method_label(value: str) -> str:
+    return {"zelle": "Zelle", "ach": "ACH"}.get(value, str(value or "").title())
+
+
+def payment_summary(*, due: int, received: int, balance: int, credit: int,
+                    methods: list[dict[str, Any]], charges: int | None = None,
+                    prior: int = 0, applied: int = 0, unapplied: int = 0,
+                    credit_used_later: int = 0) -> dict[str, Any]:
+    """One presentation for PDFs and previews. Credit held never increases the amount due."""
+    rows = []
+    if charges is not None and (prior or applied or not received):
+        rows.append(("Current Charges", money(charges)))
+    if prior:
+        rows.append(("Prior Unpaid Balance", money(prior)))
+    if applied:
+        rows.append(("Previous Credit Applied", "-" + money(applied)))
+    if received:
+        rows.extend([("Total Due", money(due)), ("Amount Paid", money(received))])
+    if credit_used_later:
+        rows.append(("Credit Applied to Later Visits", money(credit_used_later)))
+    if unapplied:
+        rows.append(("Unapplied Amount", money(unapplied)))
+
+    labels = []
+    for detail in methods:
+        method = detail["method"]
+        label = payment_method_label(method)
+        reference = str(detail.get("reference") or "").strip()
+        if reference:
+            if method == "check":
+                label += " #" + reference.lstrip("#")
+            else:
+                label += " (Ref. " + reference + ")"
+        if label and label not in labels:
+            labels.append(label)
+    note = "Paid in full" if balance == 0 else "Payment received"
+    if labels:
+        note += " by " + ", ".join(labels)
+    if applied and not received:
+        note = "Paid in full with account credit" if not balance else ""
+    return {
+        "rows": rows,
+        "note": note if received or applied else "",
+        "balance_display": money(balance),
+        "credit_display": money(credit) if credit else "",
+    }
+
+
+def _invoice_payment_summary(summary: dict[str, Any] | None, *, historical_copy: bool = False) -> dict[str, Any] | None:
+    # Issued invoices without payment details retain their original layout.
+    if not summary or summary.get("payment_details") is None:
+        return None
+    methods = summary["payment_details"]
+    applied = summary["credit_applied_cents"]
+    held = summary["available_credit_cents"]
+    if not (methods or applied or held or historical_copy and summary.get("current_invoice_paid_cents")):
+        return None
+    direct = summary["current_invoice_paid_cents"] - applied
+    balance = summary["total_amount_due_cents"]
+    # A paid visit can include money retained for later, in addition to the
+    # portion settling the visit. Never add that money to the invoice balance.
+    excess = sum(item["excess_cents"] for item in methods)
+    applied -= sum(item.get("applied_here_cents", 0) for item in methods)
+    return payment_summary(
+        due=summary["current_invoice_total_cents"] + summary["prior_unpaid_balance_cents"] - applied,
+        received=direct + excess, balance=balance, credit=held, methods=methods,
+        charges=summary["current_invoice_total_cents"], prior=summary["prior_unpaid_balance_cents"],
+        applied=applied,
+    )
 
 
 def invoice_summary_rows(summary: dict[str, Any]) -> list[tuple[str, str]]:
@@ -515,19 +588,31 @@ def build_print_preview_html(
     summary = render.get("account_summary")
     if summary and (summary.get("prior_unpaid_balance_cents") or summary.get("current_invoice_paid_cents") or summary.get("available_credit_cents")):
         has_prior = summary.get("prior_unpaid_balance_cents", 0) > 0
-        rows = invoice_summary_rows(summary)
+        payment = render.get("payment_summary")
+        rows = payment["rows"] if payment else invoice_summary_rows(summary)
         due_label = "PAID IN FULL" if render.get("suppress_payment_instructions") else "TOTAL AMOUNT DUE"
         for label, amount in rows:
             summary_rows_html += (
                 f'<tr><td colspan="4" style="text-align:right">{_esc(label)}</td>'
                 f'<td style="text-align:right">{_esc(amount)}</td></tr>'
             )
-        summary_rows_html += (
-            f'<tr style="border-top:1pt solid #102A43;border-bottom:none;">'
-            f'<td colspan="4" style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">{due_label}</td>'
-            f'<td style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">'
-            f'{_esc(summary["total_amount_due_display"])}</td></tr>'
-        )
+        if payment:
+            summary_rows_html += (
+                f'<tr class="balance"><td colspan="2">{_esc(payment["note"])}</td>'
+                f'<td colspan="2">Balance Due</td><td>{_esc(payment["balance_display"])}</td></tr>'
+            )
+            if payment["credit_display"]:
+                summary_rows_html += (
+                    f'<tr class="credit"><td colspan="4">Credit for Future Visits</td>'
+                    f'<td>{_esc(payment["credit_display"])}</td></tr>'
+                )
+        else:
+            summary_rows_html += (
+                f'<tr style="border-top:1pt solid #102A43;border-bottom:none;">'
+                f'<td colspan="4" style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">{due_label}</td>'
+                f'<td style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">'
+                f'{_esc(summary["total_amount_due_display"])}</td></tr>'
+            )
 
         prior_list = summary.get("prior_invoices") or []
         if prior_list and has_prior:
@@ -594,6 +679,10 @@ def build_print_preview_html(
   .total-row {{ display: flex; justify-content: flex-end; margin-bottom: 18px; }}
   .total-row table {{ width: auto; }}
   .total-row td {{ border-top: 1pt solid #102A43; padding: 9px 0; font-weight: bold; font-size: 13pt; }}
+  .balance td, .credit td {{ font-weight: bold; text-align: right; }}
+  .balance td {{ border-top: 1pt solid #102A43; font-size: 12pt; }}
+  .balance td:first-child {{ text-align: left; font: italic 10pt Georgia, serif; overflow-wrap: anywhere; }}
+  .credit td {{ color: #126353; background: #eff7f4; print-color-adjust: exact; }}
   .payment-section {{ margin-top: 10px; }}
   .payment-section b {{ font-size: 9pt; }}
   .insurance-coding {{ margin-top: 14px; font-size: 9pt; line-height: 1.3; }}

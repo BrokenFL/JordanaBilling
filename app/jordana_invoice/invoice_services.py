@@ -20,6 +20,7 @@ from .invoice_rendering import (
 )
 from .invoice_names import format_invoice_person_name
 from .invoice_pdf import generate_invoice_pdf
+from .billing_options import delivery
 from .payment_services import allocate_invoice_funds_locked, available_credits
 from .csv_reports import refresh_reports_after_commit
 from .service_catalog import learn_service, list_services
@@ -295,7 +296,8 @@ def _invoice_is_prior(candidate: dict[str, Any], current: dict[str, Any]) -> boo
     return False
 
 
-def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str) -> dict[str, Any]:
+def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str, *,
+                                      preview_credit: bool = False) -> dict[str, Any]:
     """Calculate the account summary values for a given invoice.
 
     This computes:
@@ -406,12 +408,29 @@ def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str)
         del item["_sort_key"]
 
     total_amount_due = current_balance + prior_unpaid_cents
-    applied_credit = conn.execute("""
-        SELECT COALESCE(SUM(a.credit_cents),0) FROM payment_allocations a
+    # Freeze only customer-facing payment details. A credit allocation is
+    # not another payment by the method used on the original visit.
+    payments = conn.execute("""
+        SELECT p.payment_id, p.method, p.reference_number, p.source_type, p.credit_cents AS excess,
+               SUM(a.credit_cents) AS credit, SUM(a.amount_cents-a.credit_cents) AS direct
+        FROM payment_allocations a
         JOIN payments p ON p.payment_id=a.payment_id AND p.status='posted'
         JOIN invoice_line_items l ON l.invoice_line_item_id=a.invoice_line_item_id
-        WHERE l.invoice_id=? AND a.status='active'""", (invoice_id,)).fetchone()[0]
+        WHERE l.invoice_id=? AND a.status='active'
+        GROUP BY p.payment_id ORDER BY p.received_at, p.created_at, p.payment_id""", (invoice_id,)).fetchall()
 
+    credits = available_credits(conn, invoice["bill_to_party_id"])
+    # A paid visit and another visit can share a draft. Any excess used on
+    # that same invoice is part of Amount Paid, not a prior payment as well.
+    proposed_by_payment = {}
+    if preview_credit:
+        left = current_balance
+        for credit in credits:
+            use = min(credit["available_cents"], left)
+            proposed_by_payment[credit["payment_id"]] = use
+            left -= use
+            if not left:
+                break
     return {
         "version": 1,
         "current_invoice_total_cents": current_total,
@@ -419,8 +438,14 @@ def calculate_invoice_account_summary(conn: sqlite3.Connection, invoice_id: str)
         "current_invoice_balance_cents": current_balance,
         "prior_unpaid_balance_cents": prior_unpaid_cents,
         "total_amount_due_cents": total_amount_due,
-        "credit_applied_cents": applied_credit,
-        "available_credit_cents": sum(c["available_cents"] for c in available_credits(conn, invoice["bill_to_party_id"])),
+        "credit_applied_cents": sum(row["credit"] for row in payments),
+        "payment_details": [
+            {"method": row["method"], "reference": row["reference_number"],
+             "excess_cents": row["excess"],
+             "applied_here_cents": row["credit"] + proposed_by_payment.get(row["payment_id"], 0)}
+            for row in payments if row["direct"]
+        ],
+        "available_credit_cents": sum(c["available_cents"] for c in credits),
         "prior_invoices": prior_invoices,
     }
 
@@ -964,8 +989,9 @@ def list_invoice_records(
 
     search_text = (search or "").strip()
     if search_text:
-        conditions.append("(i.invoice_number LIKE ? OR bp.billing_name LIKE ?)")
-        params.extend([f"%{search_text}%", f"%{search_text}%"])
+        conditions.append("""(i.invoice_number LIKE ? OR bp.billing_name LIKE ? OR i.bill_to_name_snapshot LIKE ?
+            OR EXISTS(SELECT 1 FROM invoice_line_items x WHERE x.invoice_id=i.invoice_id AND x.participants_snapshot LIKE ?))""")
+        params.extend([f"%{search_text}%"] * 4)
 
     if bill_to_party_id:
         conditions.append("i.bill_to_party_id = ?")
@@ -1107,6 +1133,10 @@ def list_invoice_records(
     else:
         page_items = enriched[offset:]
 
+    for item in page_items:
+        if item["status"] == "finalized":
+            item["delivery"] = delivery(conn, item["invoice_id"])
+
     return {
         "items": page_items,
         "total": total,
@@ -1210,7 +1240,7 @@ def get_invoice(conn: sqlite3.Connection, invoice_id: str, *, sync_draft_deliver
 
     # 3. Compute dynamic summary for draft, or use snapshot for finalized
     if invoice["status"] == "draft":
-        effective_summary = calculate_invoice_account_summary(conn, invoice_id)
+        effective_summary = calculate_invoice_account_summary(conn, invoice_id, preview_credit=apply_credit)
         # Previews never spend funds. Revalidate under the finalization lock.
         available = effective_summary["available_credit_cents"]
         proposed = min(available, effective_summary["current_invoice_balance_cents"]) if apply_credit else 0
@@ -1233,6 +1263,7 @@ def get_invoice(conn: sqlite3.Connection, invoice_id: str, *, sync_draft_deliver
         "bill_to_options": bill_to_options,
         "filing_owner": filing,
         "as_finalized_summary": as_finalized_summary,
+        "delivery": delivery(conn, invoice_id) if invoice["status"] == "finalized" else None,
         "current_status": current_status,
         "render_model": build_invoice_render_model(
             invoice,
@@ -1776,7 +1807,8 @@ def _line_item_snapshot_values(conn: sqlite3.Connection, session: sqlite3.Row | 
     catalog = learn_service(conn, session["service_mode"] or "Other")
     participants = _participant_names(conn, session_id)
     service_name = catalog["display_name"]
-    description = _service_description(session, service_name)
+    code = session["invoice_service_code"] if "invoice_service_code" in session.keys() else None
+    description = code or _service_description(session, service_name)
     amount = session["rate_cents_snapshot"] if session["rate_cents_snapshot"] is not None else session["approved_rate_cents"]
     billing_type = session["billing_session_type"] if "billing_session_type" in session.keys() else None
     custom_desc = session["custom_service_description"] if "custom_service_description" in session.keys() else None

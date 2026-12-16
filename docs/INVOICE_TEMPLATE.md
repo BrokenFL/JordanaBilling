@@ -66,14 +66,11 @@ ReportLab's PDF path imports Pillow (`PIL.Image`) at runtime, and draft packet P
 
 ## Prior Unpaid Balance & Account Summary Layout
 
-When an invoice contains prior unpaid balances or payments applied, the standard single-row "TOTAL DUE" block is replaced with a multi-row structured table displaying:
-1. **Current Charges**: Total charges generated during the current period.
-2. **Payments Applied** shows direct payments. **Previous Credit Applied** separately deducts the portion covered by earlier credit.
-3. **Current Invoice Balance**: The remaining balance for the current invoice.
-4. **Prior Unpaid Balance**: Unpaid balance from prior finalized non-void invoices.
-5. **TOTAL AMOUNT DUE**: The final sum of current balance and prior unpaid balance (rendered with large, bold text).
+New receipts and invoices with direct payments show **Total Due**, **Amount Paid** and **Balance Due**. A short note gives the payment method and reference when available. **Credit for Future Visits** appears only for a positive credit. An unassigned amount stays separate from credit. Amount Paid includes the overpayment. Using that same overpayment on a second visit in the same invoice never deducts it twice.
 
-**Credit Held for Future Visits** shows any credit left after the deduction. A paid visit printed on its own shows **PAID IN FULL** with zero due and omits payment instructions and prior bills.
+For receipts, Total Due covers the whole bill immediately before the payment, including any lines it did not reach. A visit paid at the session stands alone. If some of that payment's credit was used later, a first printing identifies that use separately. A receipt shows the credit remaining from its payment. Issued receipts and invoices keep their original snapshots and files.
+
+An invoice can also show **Current Charges**, **Previous Credit Applied** and **Prior Unpaid Balance** to explain the balance. A credit-only deduction does not imply a new payment. A paid visit printed on its own omits payment instructions and prior bills. Invoices that only have a prior balance retain the existing account summary.
 
 Below the table, if there are prior unpaid invoices, a detailed right-aligned sub-list specifies each prior invoice number, date, and its remaining unpaid balance.
 

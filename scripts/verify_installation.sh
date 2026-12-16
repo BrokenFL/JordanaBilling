@@ -50,7 +50,7 @@ finally:
 if integrity != "ok":
     raise SystemExit("SQLite integrity check failed")
 static_root = importlib.resources.files("jordana_invoice") / "static"
-for name in ("review.html", "review.js", "review.css", "js/api.js", "js/overlay_manager.js"):
+for name in ("review.html", "review.js", "review.css", "js/api.js", "js/overlay_manager.js", "js/earnings.js", "js/billing_tools.js"):
     if not (static_root / name).is_file():
         raise SystemExit(f"Missing static asset: {name}")
 print("Installed app verification passed.")

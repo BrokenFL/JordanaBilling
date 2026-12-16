@@ -70,7 +70,7 @@
       }
 
       if (closeBtn) {
-        closeBtn.onclick = function () { close({}); };
+        closeBtn.onclick = function () { if (config.requestClose) config.requestClose(); else close({}); };
       }
 
       var self = this;

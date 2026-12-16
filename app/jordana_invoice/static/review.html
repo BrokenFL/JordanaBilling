@@ -15,12 +15,12 @@
           <a class="active" href="/review" id="reviewNav">Review Queue <span id="navNeeds" class="count">0</span></a>
           <a href="#" id="calendarImportNav">Calendar Import</a>
           <a href="/month-close" id="monthCloseNav">Month End</a>
-          <a href="#" id="clientsNav">Billing Relationships</a>
           <a href="#" id="peopleNav">Clients</a>
+          <a href="#" id="clientsNav">Billing Relationships</a>
           <a href="#" id="rateCardNav">Rate Card</a>
           <a href="#" id="sessionsNav">Sessions</a>
           <a href="/invoices" id="invoicesNav">Invoices</a>
-          <a href="/reports" id="reportsNav">Reports</a>
+          <a href="/reports" id="reportsNav">Earnings &amp; Reports</a>
           <a href="/payments" id="paymentsNav">Payments</a>
           <a href="#" id="settingsNav">Settings</a>
           <button type="button" id="reportIssueBtn" class="nav-report">Report Issue</button>
@@ -146,7 +146,7 @@
                 </label>
                 <label class="field">
                   Short description
-                  <textarea id="reportIssueDescription" rows="4" maxlength="500" placeholder="Optional"></textarea>
+                  <textarea id="reportIssueDescription" rows="4" maxlength="500" placeholder="Optional"></textarea><small>Leave out client names, calendar text and private billing details.</small>
                 </label>
                 <div id="reportIssueStatus" class="report-issue-status" role="status"></div>
                 <div class="report-issue-actions">
@@ -270,7 +270,7 @@
                 <label>Review items created or updated</label><span id="syncReviewItemsChanged">0</span>
                 <label>Next automatic sync</label><span id="syncNextAutomatic">-</span>
                 <label>Raw snapshot count</label><span id="syncRawSnapshotCount">0</span>
-                <label>Open review count</label><span id="syncOpenReviewCount">0</span>
+                <label>Needs review</label><span id="syncOpenReviewCount">0</span>
                 <label>Last error</label><span id="syncLastError">-</span>
               </div>
             </section>
@@ -339,15 +339,16 @@
           <div id="monthCloseStatus" class="month-close-status" role="status"></div>
           <div class="summary-cards financial-summary-cards month-close-money" aria-live="polite">
             <div class="summary-card"><div class="summary-card-label">Total Billable</div><div class="summary-card-value" id="monthCloseBillable">$0.00</div><div class="summary-card-note">Approved service-month sessions</div></div>
-            <div class="summary-card"><div class="summary-card-label">Total Invoiced</div><div class="summary-card-value" id="monthCloseInvoiced">$0.00</div><div class="summary-card-note">Finalized for this service month</div></div>
-            <div class="summary-card"><div class="summary-card-label">Payments Applied</div><div class="summary-card-value" id="monthClosePayments">$0.00</div><div class="summary-card-note">Applied to this service month</div></div>
-            <div class="summary-card"><div class="summary-card-label">Outstanding</div><div class="summary-card-value" id="monthCloseOutstanding">$0.00</div><div class="summary-card-note">For this service month only</div></div>
+            <div class="summary-card"><div class="summary-card-label">Total Invoiced</div><div class="summary-card-value" id="monthCloseInvoiced">$0.00</div><div class="summary-card-note">Finalized for the selected period</div></div>
+            <div class="summary-card"><div class="summary-card-label">Collected</div><div class="summary-card-value" id="monthCloseCollected">$0.00</div><div class="summary-card-note">By payment date</div></div>
+            <div class="summary-card"><div class="summary-card-label">Payments Applied</div><div class="summary-card-value" id="monthClosePayments">$0.00</div><div class="summary-card-note">By service date</div></div>
+            <div class="summary-card"><div class="summary-card-label">Outstanding</div><div class="summary-card-value" id="monthCloseOutstanding">$0.00</div><div class="summary-card-note">For the selected period</div></div>
             <div class="summary-card"><div class="summary-card-label">Client Credits</div><div class="summary-card-value" id="monthCloseCredits">$0.00</div><div class="summary-card-note">Available now across all months</div></div>
           </div>
           <div id="monthCloseChecks" class="month-close-checks"><div class="empty-state">Choose a month and run the check.</div></div>
           <div class="month-tools">
             <button id="compareMonthEnd">Compare with iPhone calendar</button>
-            <button id="recoveryTool">Advanced calendar recovery</button>
+
           </div>
         </section>
 
@@ -406,6 +407,11 @@
               <select id="sessionsPaymentStatusFilter">
                 <option value="">All payment statuses</option>
                 <option value="unpaid">Unpaid</option>
+                <option value="settled">Paid</option>
+                <option value="partial">Partially paid</option>
+                <option value="draft">Draft</option>
+                <option value="unbilled">Awaiting invoice</option>
+                <option value="pending">Needs review</option>
                 <option value="paid_at_session">Paid at time of session</option>
               </select>
               <select id="sessionsArchiveFilter">
@@ -445,14 +451,15 @@
           <div class="crm-header">
             <div><h2>Invoices</h2><p>Preview, finalize, and preserve invoice history.</p></div>
             <div class="crm-tools">
+              <label class="field">Find invoice<input type="search" id="invoiceSearch" placeholder="Number, client or payer"></label>
               <label class="field">Status<select id="invoiceStatusFilter"><option value="">All</option><option value="draft">Draft</option><option value="finalized">Finalized</option></select></label>
               <label class="field">Service Period<select id="invoiceDraftMonthFilter"><option value="">All</option></select></label>
               <button id="newInvoiceBtn" class="save">Create Invoice</button>
             </div>
           </div>
           <div class="summary-cards financial-summary-cards" id="invoiceSummaryCards" aria-live="polite">
-            <div class="summary-card"><div class="summary-card-label">Total Billable</div><div class="summary-card-value" id="invoiceBillableValue">$0.00</div><div class="summary-card-note">Approved sessions in this service month</div></div>
-            <div class="summary-card"><div class="summary-card-label">Total Invoiced</div><div class="summary-card-value" id="invoiceInvoicedValue">$0.00</div><div class="summary-card-note">Finalized for this service month</div></div>
+            <div class="summary-card"><div class="summary-card-label">Total Billable</div><div class="summary-card-value" id="invoiceBillableValue">$0.00</div><div class="summary-card-note">Approved visits in the selected period</div></div>
+            <div class="summary-card"><div class="summary-card-label">Total Invoiced</div><div class="summary-card-value" id="invoiceInvoicedValue">$0.00</div><div class="summary-card-note">Finalized for the selected period</div></div>
           </div>
           <div id="draftMonthTotals" class="draft-month-summary" aria-live="polite"></div>
           <div class="invoice-batch-toolbar" aria-label="Draft invoice packet tools">
@@ -486,8 +493,9 @@
             <button id="addCreditBtn">Record Credit</button>
           </div>
           <div class="summary-cards financial-summary-cards" id="paymentsSummaryCards" aria-live="polite">
-            <div class="summary-card"><div class="summary-card-label">Payments Applied</div><div class="summary-card-value" id="paymentsAppliedValue">$0.00</div><div class="summary-card-note">Applied to this service month</div></div>
-            <div class="summary-card"><div class="summary-card-label">Outstanding</div><div class="summary-card-value" id="paymentsOutstandingValue">$0.00</div><div class="summary-card-note">For this service month only</div></div>
+            <div class="summary-card"><div class="summary-card-label">Collected</div><div class="summary-card-value" id="paymentsReceivedValue">$0.00</div><div class="summary-card-note">By payment date</div></div>
+            <div class="summary-card"><div class="summary-card-label">Payments Applied</div><div class="summary-card-value" id="paymentsAppliedValue">$0.00</div><div class="summary-card-note">By service date</div></div>
+            <div class="summary-card"><div class="summary-card-label">Outstanding</div><div class="summary-card-value" id="paymentsOutstandingValue">$0.00</div><div class="summary-card-note">For the selected period</div></div>
           </div>
           <details id="payerCredits" class="month-close-check informational" hidden>
             <summary id="creditSummary"></summary>
@@ -515,6 +523,7 @@
           <div class="payments-panel" id="paymentsOutstandingPanel">
             <div class="invoice-layout">
               <section>
+                <label>Time since issue <select id="ageFilter"></select></label>
                 <table class="review-table invoice-list-table unpaid-list-table">
                   <thead><tr><th>Status</th><th>Service Period</th><th>Bill To</th><th>Total</th><th>Paid</th><th>Balance</th><th>Action</th></tr></thead>
                   <tbody id="unpaidRows"></tbody>
@@ -530,17 +539,17 @@
             </table>
           </div>
           <div class="payments-panel" id="paymentsAllPaymentsPanel" hidden>
+            <label>Show <select id="paymentBasis"><option value="service">Applied by service month</option><option value="received">Received by payment date</option></select></label>
             <table class="review-table all-payments-table">
-              <thead><tr><th>Payment Date</th><th>Bill To</th><th>Service Period</th><th>Method</th><th>Reference</th><th>Received From</th><th>Amount Applied</th><th>Status</th><th>Open</th></tr></thead>
+              <thead><tr><th>Payment Date</th><th>Bill To</th><th>Service Period</th><th>Method</th><th>Reference</th><th>Received From</th><th>Received</th><th>Amount Applied</th><th>Status</th><th>Open</th></tr></thead>
               <tbody id="allPaymentsRows"></tbody>
             </table>
           </div>
         </section>
 
         <section class="crm-view" id="reportsView" hidden>
-          <div class="crm-header">
-            <div><h2>Reports</h2><p>Download billing and appointment exports</p></div>
-          </div>
+          <section id="earningsPanel" hidden></section>
+          <h3>Annual exports</h3>
           <div class="reports-toolbar" id="reportsToolbar">
             <label class="field">Year
               <select id="reportsYearSelect"></select>
@@ -549,16 +558,9 @@
           </div>
           <div id="reportsRefreshMessage" class="settings-message" role="status"></div>
           <div class="reports-error" id="reportsError" hidden></div>
-          <div class="report-card-grid">
-            <div class="report-card">
-              <h3>Support Diagnostics</h3>
-              <p class="report-card-desc">Create a sanitized technical report for troubleshooting. Client names, raw calendar text, invoices, and the database are excluded.</p>
-              <button id="downloadSupportDiagnosticsBtn" class="save">Download Diagnostics JSON</button>
-            </div>
-          </div>
           <div class="report-card-grid" id="reportCardGrid"></div>
           <section class="monthly-calendar-review" id="monthlyCalendarReview" aria-labelledby="monthlyCalendarHeading">
-            <h3 id="monthlyCalendarHeading">Monthly Calendar Comparison</h3>
+            <h3 id="monthlyCalendarHeading">Monthly Calendar Comparison</h3><button type="button" id="calendarBackToMonthEnd">Back to Month End</button>
             <p>Compare the iPhone calendar export with Jordana’s approved sessions. Every timed calendar event stays visible for manual review.</p>
             <form id="monthlyCalendarForm" class="monthly-calendar-controls">
               <label class="field">Month<select id="monthlyCalendarMonth" required></select></label>
@@ -597,6 +599,14 @@
           <div class="settings-notice">
             Changes here affect future finalized invoices only. Existing finalized invoices keep their frozen business profile snapshots.
           </div>
+          <details class="support-details"><summary>Support and recovery</summary>
+            <button id="recoveryTool">Advanced calendar recovery</button>
+            <p id="settingsDiagMessage" role="status"></p><p id="settingsDiagError" class="reports-error" hidden></p>
+            <div class="report-card">
+              <p class="report-card-desc">Create a sanitized technical report for troubleshooting. Client names, raw calendar text, invoices, and the database are excluded.</p>
+              <button id="downloadSupportDiagnosticsBtn" class="save">Download Diagnostics JSON</button>
+            </div>
+          </details>
           <div class="settings-readiness" id="settingsReadiness"></div>
           <form class="settings-form" id="businessProfileForm">
             <section class="settings-card">

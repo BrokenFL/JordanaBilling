@@ -66,7 +66,7 @@ An existing deliberate session payer is preserved. Valid relationship defaults m
 
 ### Organization Bill To Eligibility
 
-When a billing relationship with an organization payer is saved, that organization becomes immediately eligible as Bill To for covered clients in the review UI. The candidate payload includes `bill_to_options` listing active billing-party records connected to confirmed participants via `client_accounts`. The UI renders these as `party:`-prefixed option values.
+Bill to offers Self pay for a single confirmed participant and a button for each active saved payer covering every confirmed participant. Choosing a payer changes only this visit. A saved payer uses the exact relationship and billing party IDs. Self pay detaches the visit from the relationship and leaves the saved choice available. Payment Handling and payment method remain separate.
 
 `refresh_candidate_suggestions` auto-assigns the relationship default account/billing-party to a session only when:
 - the session has no account_id and no billing_party_id, and
@@ -287,13 +287,9 @@ Success persists the decision, closes the overlay, clears stale state, refreshes
 
 ## Billing Relationships
 
-Billing Relationships is payer-centered:
+Use **Add payer** from a client record or a visit with confirmed clients. Choose who receives the invoice, then review the recipient and covered clients together before saving. A new relationship started from a visit also selects the payer for that visit.
 
-1. choose payer type and payer
-2. explicitly select covered clients
-3. review and save
-
-The payer is not automatically covered. Session participants remain selectable but are not silently preselected. Changing payer clears stale covered-client selections. Selected-client chips are the source of truth.
+In the standalone directory, choose the payer, select covered clients and review the result. Changing payer type clears manual covered-client selections. Unresolved names never create new people.
 
 Saving persists transactionally to SQLite. Approved sessions are never silently rewritten. Deactivation preserves history; permanent deletion is not implemented.
 

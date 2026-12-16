@@ -32,7 +32,7 @@ for (const [input, expected] of cases) {
         js = Path("app/jordana_invoice/static/review.js").read_text()
         self.assertIn("function invoiceServicePeriodLabel(invoice)", js)
         self.assertGreaterEqual(js.count("invoiceServicePeriodLabel("), 4)
-        self.assertIn("<td><span class=\"primary\">${escapeHtml(invoiceServicePeriodLabel(row))}</span></td>", js)
+        self.assertIn("<td><span class=\"primary\">${escapeHtml(invoiceServicePeriodLabel(row))}</span>", js)
         self.assertIn("<td>${escapeHtml(invoiceServicePeriodLabel(inv))}</td>", js)
         self.assertNotIn("${fmt(row.billing_period_start)} – ${fmt(row.billing_period_end)}", js)
         self.assertNotIn("${fmt(inv.billing_period_start)} – ${fmt(inv.billing_period_end)}", js)
@@ -62,12 +62,12 @@ for (const [input, expected] of cases) {
         self.assertIn("duration-cell", row_fn)
         self.assertIn("rate-cell", row_fn)
 
-    def test_invoice_library_uses_only_status_and_service_period_filters(self):
+    def test_invoice_library_uses_search_status_and_service_period_filters(self):
         html = Path("app/jordana_invoice/static/review.html").read_text()
         self.assertIn('id="invoiceStatusFilter"', html)
         self.assertIn('id="invoiceDraftMonthFilter"', html)
         self.assertIn('Service Period', html)
-        self.assertNotIn('id="invoiceSearch"', html)
+        self.assertIn('id="invoiceSearch"', html)
         self.assertNotIn('id="invoicePaymentStatusFilter"', html)
         self.assertNotIn('id="invoiceBillToFilter"', html)
         self.assertNotIn('id="invoiceDateFilter"', html)
@@ -692,7 +692,7 @@ for (const [args, expected] of cases) {
         end = js.index("function renderRelationshipEditor")
         editor = js[start:end]
 
-        self.assertIn('const mergeButton = !p.is_proposed && p.person_id ? \'<button id="mergePersonBtn">Merge...</button>\' : "";', editor)
+        self.assertIn('const mergeButton = featureOn("merge") && !p.is_proposed && p.person_id ? \'<button id="mergePersonBtn">Merge...</button>\' : "";', editor)
         self.assertIn('if ($("mergePersonBtn")) $("mergePersonBtn").onclick = async () => {', editor)
 
     def test_client_record_ui_has_new_sections_and_collapsed_advanced(self):
@@ -881,7 +881,8 @@ for (const [args, expected] of cases) {
         end = js.index('["clientSearch","peopleSearch"]')
         person_record = js[start:end]
 
-        self.assertIn("pays for herself", person_record)
+        self.assertIn("· Self pay", person_record)
+        self.assertIn("If someone else pays, choose Add payer below", person_record)
 
     def test_third_party_payer_relationship_language(self):
         js = Path("app/jordana_invoice/static/review.js").read_text()
@@ -910,7 +911,8 @@ for (const [args, expected] of cases) {
         end = js.index('["clientSearch","peopleSearch"]')
         person_record = js[start:end]
 
-        self.assertIn("Related billing group information", person_record)
+        self.assertIn("Saved billing relationships", person_record)
+        self.assertIn("Payers on past and current visits", person_record)
         self.assertIn("secondary-heading", person_record)
 
     def test_invoice_table_renders_expected_columns(self):
@@ -1266,7 +1268,17 @@ for (const [args, expected] of cases) {
         self.assertIn('path.suffix in {".html", ".css", ".js"}', server)
         self.assertIn('self.send_header("Cache-Control", "no-store")', server)
         self.assertIn('review.css?v={css_version}', server)
-        self.assertIn('review.js?v={js_version}', server)
+        from jordana_invoice.review_server import make_handler
+
+        handler = object.__new__(make_handler(":memory:", write_token="test-only"))
+        html = handler.render_review_html(Path("app/jordana_invoice/static/review.html"), "test-nonce")
+        positions = []
+        for name in ("js/earnings.js", "js/billing_tools.js", "review.js"):
+            prefix = f'<script src="/static/{name}?v='
+            self.assertIn(prefix, html)
+            self.assertTrue(html.split(prefix, 1)[1].split('"', 1)[0].isdigit())
+            positions.append(html.index(prefix))
+        self.assertEqual(positions, sorted(positions))
 
     def test_settings_screen_uses_existing_business_profile_api_and_defaults(self):
         html = Path("app/jordana_invoice/static/review.html").read_text()
@@ -1327,7 +1339,7 @@ for (const [args, expected] of cases) {
         self.assertIn('id="sessionsReviewStatusFilter"', html)
         self.assertIn('>All</option>', html)
         self.assertIn('Needs Classification', html)
-        self.assertNotIn('Needs review</option>', html)
+        self.assertIn('<option value="pending">Needs review</option>', html)
         self.assertNotIn('Ready to approve', html)
         self.assertIn('id="sessionsPaymentStatusFilter"', html)
         self.assertIn('id="sessionsRows"', html)
@@ -1457,7 +1469,7 @@ for (const [args, expected] of cases) {
 
     def test_reports_page_title_and_document_title(self):
         js = Path("app/jordana_invoice/static/review.js").read_text()
-        self.assertIn('$("pageTitle").textContent = "Reports"', js)
+        self.assertIn('$("pageTitle").textContent = $("reportsNav").textContent', js)
         self.assertIn('document.title = "Jordana Billing - Reports"', js)
 
     def test_in_app_quit_button_uses_tokenized_endpoint_and_status(self):

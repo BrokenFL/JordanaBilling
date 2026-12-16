@@ -1043,7 +1043,7 @@ def list_paid_invoices(conn: sqlite3.Connection, *, billing_month: str | None = 
     return _sort_payment_rows(results, "bill_to_display_name")
 
 
-def list_all_payments(conn: sqlite3.Connection, *, billing_month: str | None = None) -> list[dict[str, Any]]:
+def list_all_payments(conn: sqlite3.Connection, *, billing_month: str | None = None, by_received: bool = False) -> list[dict[str, Any]]:
     """Return the recorded payment ledger for the Payments screen.
 
     Sorts by bill-to last name, then stable by payment date.
@@ -1095,20 +1095,31 @@ def list_all_payments(conn: sqlite3.Connection, *, billing_month: str | None = N
         """
     ).fetchall()
     results: list[dict[str, Any]] = []
+    allocations = {}
+    for entry in conn.execute("""
+        SELECT a.payment_id, COALESCE(NULLIF(i.billing_month,''),substr(i.billing_period_start,1,7),
+                   substr(s.session_date,1,7)) AS period,
+               SUM(a.amount_cents) AS amount, SUM(a.credit_cents) AS credit
+        FROM payment_allocations a JOIN payments p USING(payment_id)
+        JOIN sessions s ON s.id=a.session_id
+        LEFT JOIN invoice_line_items l ON l.invoice_line_item_id=a.invoice_line_item_id
+        LEFT JOIN invoices i ON i.invoice_id=l.invoice_id
+        WHERE a.status='active' AND p.status='posted' AND (l.invoice_line_item_id IS NULL OR i.status IN ('draft','finalized'))
+        GROUP BY a.payment_id,period ORDER BY period"""):
+        allocations.setdefault(entry["payment_id"], {})[entry["period"]] = entry
     for row in rows:
+        parts = allocations.get(row["payment_id"], {})
         row_period = text(row["invoice_period"])
-        if period and row_period != period:
-            continue
-        applied = conn.execute(
-            """
-            SELECT COALESCE(SUM(pa.amount_cents), 0)
-            FROM payment_allocations pa
-            WHERE pa.payment_id = ? AND pa.status = 'active'
-            """,
-            (row["payment_id"],),
-        ).fetchone()[0]
-        if row["status"] != "posted":
-            applied = 0
+        if period:
+            if by_received:
+                if row["received_at"][:7] != period:
+                    continue
+            elif period not in parts and (parts or row_period != period):
+                continue
+        shown = list(parts.values()) if by_received or not period else [parts[period]] if period in parts else []
+        applied = sum(a["amount"] for a in shown)
+        if period and not by_received:
+            row_period = period
         invoice_nums = row["invoice_numbers"] or ""
         if invoice_nums and "," in invoice_nums:
             invoice_display = "Multiple invoices"
@@ -1131,6 +1142,8 @@ def list_all_payments(conn: sqlite3.Connection, *, billing_month: str | None = N
             "status": row["status"],
             "source_type": row["source_type"],
             "amount_applied_cents": applied,
+            "period_credit_cents": sum(a["credit"] for a in shown),
+            "applied_periods": [{"month":a["period"],"amount":a["amount"],"credit":a["credit"]} for a in shown],
             "invoice_numbers": invoice_display,
             "invoice_period": row_period,
             "invoice_period_display": _month_label(row_period),

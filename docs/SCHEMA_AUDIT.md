@@ -9,7 +9,7 @@ The schema is additive and local-first. The operational database is authoritativ
 The current migration head is:
 
 ```text
-027_payer_credits
+028_print_preferences
 ```
 
 The registered migrations are:
@@ -41,6 +41,7 @@ The registered migrations are:
 25. `025_historical_review` — explicit candidate calendar-review state
 26. `026_corrected_receipts` — corrected receipt history
 27. `027_payer_credits` — additive `credit_cents` on payments and payment allocations, default zero. Existing paid amounts, allocations, draft lines and finalized snapshots remain unchanged. The migration runner verifies a backup first. On failure use the runner's rollback and verified backup recovery process.
+28. `028_print_preferences` — optional service code columns on people and sessions, a client reference for a visit override, and a separate invoice delivery event history. No existing invoice or receipt changes.
 26. `026_corrected_receipts` — immutable linked corrected-receipt snapshots and PDFs
 
 Do not describe `001_base` as the current migration. It is the first migration in the active sequence.

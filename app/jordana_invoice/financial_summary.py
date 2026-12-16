@@ -31,23 +31,29 @@ def get_financial_summary(
     month: str | None = None,
     *,
     today: date | None = None,
+    all_months: bool = False,
 ) -> dict[str, Any]:
     """Return totals attributed to one service month, always as integer cents."""
-    selected_month, month_start, month_end = _month_bounds(month, today=today)
+    if all_months:
+        selected_month, month_start, month_end = "%", "0001-01-01", "9999-12-31"
+    else:
+        selected_month, month_start, month_end = _month_bounds(month, today=today)
     invoice_month = _invoice_month_expression()
 
     total_billable_cents = int(conn.execute(
         """SELECT COALESCE(SUM(COALESCE(s.rate_cents_snapshot, s.approved_rate_cents, 0)), 0)
            FROM sessions s
-           WHERE s.review_status = 'approved' AND substr(s.session_date, 1, 7) = ?
+           WHERE s.review_status = 'approved' AND substr(s.session_date, 1, 7) LIKE ?
              AND s.billable_status NOT IN ('excluded', 'nonbillable')
              AND s.appointment_status != 'scheduled'
-             AND NOT (s.appointment_status IN ('cancelled', 'no_show') AND s.billing_treatment != 'billable')""",
+             AND COALESCE(s.billing_treatment,'')!='waived'
+             AND (s.appointment_status NOT IN ('cancelled','no_show','timely_cancellation','late_cancellation')
+                  OR s.billing_treatment IN ('billable','bill_full_fee','custom_fee'))""",
         (selected_month,),
     ).fetchone()[0] or 0)
     total_invoiced_cents = int(conn.execute(
         f"""SELECT COALESCE(SUM(i.total_cents), 0) FROM invoices i
-            WHERE i.status = 'finalized' AND {invoice_month} = ?""",
+            WHERE i.status = 'finalized' AND {invoice_month} LIKE ?""",
         (selected_month,),
     ).fetchone()[0] or 0)
     payments_applied_cents = int(conn.execute(
@@ -58,8 +64,8 @@ def get_financial_summary(
             LEFT JOIN invoice_line_items li ON li.invoice_line_item_id = pa.invoice_line_item_id
             LEFT JOIN invoices i ON i.invoice_id = li.invoice_id
             WHERE pa.status = 'active' AND p.status = 'posted'
-              AND ((li.invoice_line_item_id IS NOT NULL AND i.status IN ('draft','finalized') AND {invoice_month} = ?)
-                OR (li.invoice_line_item_id IS NULL AND substr(s.session_date, 1, 7) = ?))""",
+              AND ((li.invoice_line_item_id IS NOT NULL AND i.status IN ('draft','finalized') AND {invoice_month} LIKE ?)
+                OR (li.invoice_line_item_id IS NULL AND substr(s.session_date, 1, 7) LIKE ?))""",
         (selected_month, selected_month),
     ).fetchone()[0] or 0)
     outstanding_cents = int(conn.execute(
@@ -74,7 +80,7 @@ def get_financial_summary(
               WHERE pa.status = 'active' AND p.status = 'posted'
               GROUP BY li.invoice_id
             ) paid ON paid.invoice_id = i.invoice_id
-            WHERE i.status = 'finalized' AND {invoice_month} = ?""",
+            WHERE i.status = 'finalized' AND {invoice_month} LIKE ?""",
         (selected_month,),
     ).fetchone()[0] or 0)
 
@@ -85,12 +91,12 @@ def get_financial_summary(
     ).fetchone()[0] or 0)
     draft_value_cents = int(conn.execute(
         f"""SELECT COALESCE(SUM(total_cents), 0) FROM invoices i
-            WHERE status = 'draft' AND {invoice_month} = ?""",
+            WHERE status = 'draft' AND {invoice_month} LIKE ?""",
         (selected_month,),
     ).fetchone()[0] or 0)
 
     return {
-        "month": selected_month,
+        "month": "" if all_months else selected_month,
         "month_start": month_start,
         "month_end_exclusive": month_end,
         "total_billable_cents": total_billable_cents,

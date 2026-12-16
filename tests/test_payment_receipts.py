@@ -188,6 +188,40 @@ class PaymentReceiptTests(unittest.TestCase):
         self.assertEqual(result["snapshot"]["allocations"][0]["reference_display"], "Session")
         self.assertEqual(result["snapshot"]["filing_owner"]["selected"]["person_id"], self.person["person_id"])
 
+    def test_late_receipt_uses_whole_invoice_and_balance_at_each_payment(self):
+        first = self._approved_session("first")
+        second = self._approved_session("second", start_at="2026-05-11T10:00:00-04:00")
+        invoice = self._finalize_invoice([first["id"], second["id"]])["invoice"]["invoice_id"]
+        payments = [record_invoice_payment(self.conn, invoice_id=invoice, payment_date="2026-05-15",
+                                           amount_cents=15000, payment_method=method)["payment"]
+                    for method in ("ach", "cash")]
+        self.assertNotEqual(payments[0]["payment_id"], payments[1]["payment_id"])
+        a, b = [preview_payment_receipt(self.conn, p["payment_id"])["snapshot"]["payment_summary"]
+                for p in payments]
+        self.assertEqual(dict(a["rows"]), {"Total Due": "$300.00", "Amount Paid": "$150.00"})
+        self.assertEqual(a["balance_display"], "$150.00")
+        self.assertEqual(a["note"], "Payment received by ACH")
+        self.assertEqual(dict(b["rows"]), {"Total Due": "$150.00", "Amount Paid": "$150.00"})
+        self.assertEqual(b["balance_display"], "$0.00")
+        self.assertEqual(b["credit_display"], "")
+
+    def test_check_overpayment_pdf_separates_credit_and_balance(self):
+        from pypdf import PdfReader
+        session = self._approved_session("overpaid-check")
+        invoice = self._finalize_invoice(session["id"])["invoice"]["invoice_id"]
+        payment = record_invoice_payment(self.conn, invoice_id=invoice, payment_date="2026-05-15",
+                                         amount_cents=17500, confirmed_credit_cents=2500,
+                                         payment_method="check", reference_number="1234")["payment"]
+        result = create_payment_receipt(self.conn, payment["payment_id"], pdf_root=self.root / "Receipts")
+        summary = result["snapshot"]["payment_summary"]
+        self.assertEqual(dict(summary["rows"]), {"Total Due": "$150.00", "Amount Paid": "$175.00"})
+        self.assertEqual(summary["credit_display"], "$25.00")
+        self.assertEqual(summary["balance_display"], "$0.00")
+        content = " ".join(PdfReader(result["receipt"]["pdf_path"]).pages[0].extract_text().split())
+        for label in ("Total Due", "Amount Paid", "Balance Due", "Credit for Future Visits", "Paid in full by Check #1234"):
+            self.assertIn(label, content)
+        self.assertNotIn("before payment", content.lower())
+
     def test_partial_payment_shows_remaining_balance(self):
         session = self._approved_session("partial", amount="200.00")
         invoice = self._finalize_invoice(session["id"])["invoice"]["invoice_id"]
@@ -340,7 +374,12 @@ class PaymentReceiptTests(unittest.TestCase):
         self.assertIn("RECEIPT", text)
         self.assertIn("Paid on May 15, 2026", text)
         self.assertIn("R-2026-0001", text)
-        self.assertIn("AMOUNT PAID", text)
+        self.assertIn("Total Due", text)
+        self.assertIn("Amount Paid", text)
+        self.assertIn("Balance Due", text)
+        self.assertIn("Paid in full by Zelle", text)
+        self.assertNotIn("Credit for Future Visits", text)
+        self.assertNotIn("Before Payment", text)
         self.assertNotIn("PAYMENT RECEIPT", text)
         self.assertNotIn("Please make checks payable to", text)
 
@@ -628,7 +667,8 @@ class PaymentReceiptTests(unittest.TestCase):
         self.assertIn("CORRECTED RECEIPT", " ".join(text.split()))
         self.assertIn("Psychotherapy Session / House Call", text)
         self.assertIn("No additional charge or payment.", text)
-        self.assertIn("AMOUNT PAID", text)
+        self.assertIn("Amount Paid", text)
+        self.assertIn("Balance Due", text)
 
 
 if __name__ == "__main__":

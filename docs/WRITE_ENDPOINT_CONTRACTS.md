@@ -81,29 +81,25 @@ through the existing Review endpoints.
 
 - **Handler**: inline in `do_POST`
 - **Service**: `save_relationship_section(conn, candidate_id, data)`
-- **Accepted fields**: `participants` (list of dicts with `person_id`, `display_name`, `is_primary`, `is_proposed`)
-- **Required fields**: `participants` (enforced at service level)
-- **Optional fields**: individual participant fields
-- **Success status**: 200
-- **Success response**: full candidate detail dict
-- **DB tables**: `people`, `session_participants`, `calendar_aliases`, `audit_log`
-- **Idempotent**: yes — repeated saves with same participants produce same state
-- **Existing tests**: `test_review_services.py` (service-level)
-- **Missing contract coverage**: HTTP-level shape, missing participants behavior
+
+Supply `participants` with the confirmed people. The standard edit supports `primary_person_id`, `account_id`, `billing_party_id` and `default_billing_party_id`.
+
+When `use_saved_relationship` is true, supply the current participant IDs, `account_id` and `billing_party_id`. An approved or excluded visit, changed participants, inactive payer, mismatched payer or incomplete coverage prevents attachment. Only the selected visit's billing link and derived suggestions change. The response is HTTP 200 with updated candidate detail.
+
+- **Tables** include `sessions`, `people`, `session_participants`, `calendar_aliases` and `audit_log`.
+- **Repeat saves** keep the same payer and participants. Each save records an audit event.
+- **Service coverage** includes `test_review_services.py` and `test_clean_account_workflow_fixes.py`.
 
 ### POST /api/review/candidates/{id}/save-billing
 
 - **Handler**: inline in `do_POST`
 - **Service**: `save_billing_section(conn, candidate_id, data)`
-- **Accepted fields**: `billing_party_id`
-- **Required fields**: `billing_party_id` (enforced at service level)
-- **Optional fields**: none
-- **Success status**: 200
-- **Success response**: full candidate detail dict
-- **DB tables**: `sessions`, `audit_log`
-- **Idempotent**: yes
-- **Existing tests**: `test_review_services.py` (service-level)
-- **Missing contract coverage**: HTTP-level shape
+
+The payload supports `billing_party_id`, `bill_to_person_id`, `billing_party` and optional `detach_account`. The Self pay action sends the confirmed person's ID and sets `detach_account` to true. This clears the account link for the visit only and leaves saved relationships intact. The response is HTTP 200 with updated candidate detail.
+
+- **Tables** include `sessions`, `billing_parties` and `audit_log`.
+- **Repeat saves** of the same payer preserve the choice.
+- **Service coverage** includes `test_review_services.py` and `test_clean_account_workflow_fixes.py`.
 
 ### POST /api/review/candidates/{id}/save-session
 
@@ -1383,3 +1379,13 @@ enum-like choices) before the service layer is called.
   token, Origin, Host and JSON guards. Controlled validation errors return 400.
 
 See `SOFTWARE_UPDATES.md` for promotion and installed-Mac verification.
+
+## Local workflow changes after Test.47
+
+- `POST /api/people/{id}` can set or clear an optional `invoice_service_code`. Omitting the field preserves the stored preference. The value is plain billing text limited to 30 characters. Insurance diagnosis fields stay in their separate invoice-specific workflow.
+- `POST /api/review/candidates/{id}/save-session` and `/approve` accept an optional `visit_service_code`, including an explicit blank to print standard wording. The editor sends the client ID and displayed default for validation. A saved override is scoped to that client and visit. Approval snapshots the wording for eligible completed individual visits. The rate, attendance and billing treatment are independent.
+- `GET /api/people/{id}/merge-preview?duplicate={other}` returns the two records, blockers and a preview token. The first ID is the client to keep. The client editor includes the token in `POST /api/people/{id}/merge`. The service checks for conflicts and stale previews, requires a verified protected backup on the operational path, then rechecks inside the merge transaction. Older callers without a token still receive conflict checks. A confirmed merge marks the duplicate inactive. Historical invoices and receipts stay frozen. Credits stay with the original Bill To identity.
+- `POST /api/invoices/{id}/delivery-record` records a manually confirmed sent date and method for a finalized invoice. Valid methods are `email`, `mail`, `in_person`, `other` and `clear`. The date cannot be in the future. Clear appends an event so the earlier entry remains auditable. The route never sends a document or edits an invoice.
+- `GET /api/payments/{id}/receipt-copy` and `GET /api/invoices/{id}/invoice-copy` return PDFs from saved document details. They leave the stored PDF, numbering, balances, approval decisions and existing correction history intact. A copy cannot apply a newly edited service code to a previously issued document.
+- `GET /api/earnings?start=YYYY-MM-DD&end=YYYY-MM-DD` uses inclusive dates. Earned is gross approved charges by visit date including approved cancellation fees. Collected uses posted payments by receipt date. Open balances use finalized service lines less their active posted allocations. Reusing credit does not count as new money. Current credit is shown across all periods. Visits and average fee use completed visits only.
+- `GET /api/people/{id}/statement` groups ledger activity by Bill To. A shared payer's statement can cover several clients. It is an internal view. Net tracks the running difference between charges and money received, including advance payments.

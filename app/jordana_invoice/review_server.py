@@ -403,6 +403,14 @@ def is_safe_validation_error(error: Exception) -> bool:
     if isinstance(error, ValueError):
         msg = str(error)
         safe_messages = {
+            "Enter only the service code, up to 30 letters, digits, spaces, slashes or hyphens.",
+            "The client changed. Reopen the visit to check the service code.",
+            "The default code changed. Reopen the visit to check the service code.",
+            "Client records changed. Review them again before merging.",
+            "Choose two active client records.",
+            "The service codes differ. Check the client profiles and clear the outdated code first.",
+            "The records have conflicting active rates. Resolve them in Rate Card first.",
+            "These clients appear together on a visit. Review that visit before combining them.",
             # Accounts / Members
             "Account not found.",
             "A billing relationship already exists for this client.",
@@ -820,6 +828,21 @@ def make_handler(
                     else:
                         self.send_json(search_people(self.conn(), first(query, "q")))
                     return
+                if parsed.path.startswith("/api/people/") and parsed.path.endswith("/statement"):
+                    from .earnings import payment_statement
+                    from .billing_options import enabled
+                    if not enabled("statements"):
+                        raise ValueError("Statements are off.")
+                    self.send_json({"parties":payment_statement(self.conn(),parsed.path.split("/")[3])})
+                    return
+                if parsed.path.startswith("/api/people/") and parsed.path.endswith("/merge-preview"):
+                    from .review_services import merge_preview
+                    self.send_json(merge_preview(self.conn(),parsed.path.split("/")[3],first(parse_qs(parsed.query),"duplicate")))
+                    return
+                if parsed.path == "/api/similar-clients":
+                    from .review_services import similar_people
+                    self.send_json(similar_people(self.conn(),first(parse_qs(parsed.query),"name")))
+                    return
                 if parsed.path.startswith("/api/people/") and parsed.path.endswith("/account-summary"):
                     person_id = parsed.path.strip("/").split("/")[2]
                     from .payment_services import client_account_summary as _cas
@@ -917,9 +940,21 @@ def make_handler(
                 if parsed.path == "/api/credits":
                     self.send_json({"items": available_credits(self.conn())})
                     return
+                if parsed.path == "/api/billing-options":
+                    from .billing_options import options
+                    self.send_json(options())
+                    return
+                if parsed.path == "/api/earnings":
+                    from .earnings import earnings
+                    from .billing_options import enabled
+                    if not enabled("earnings"):
+                        raise ValueError("Earnings is off.")
+                    query = parse_qs(parsed.query)
+                    self.send_json(earnings(self.conn(), first(query,"start"),first(query,"end")))
+                    return
                 if parsed.path == "/api/financial-summary":
                     query = parse_qs(parsed.query)
-                    self.send_json(get_financial_summary(self.conn(), first(query, "month") or None))
+                    self.send_json(get_financial_summary(self.conn(), first(query, "month") or None, all_months=first(query,"all")=="1"))
                     return
                 if parsed.path == "/api/month-close":
                     query = parse_qs(parsed.query)
@@ -963,10 +998,18 @@ def make_handler(
                         "service_period_options": list_payment_service_period_options(self.conn()),
                     })
                     return
+                if parsed.path.startswith("/api/payments/") and parsed.path.endswith("/receipt-copy"):
+                    from .print_copies import receipt_copy
+                    self.send_pdf(receipt_copy(self.conn(), parsed.path.split("/")[3]), "Receipt-copy.pdf")
+                    return
+                if parsed.path.startswith("/api/invoices/") and parsed.path.endswith("/invoice-copy"):
+                    from .print_copies import invoice_copy
+                    self.send_pdf(invoice_copy(self.conn(), parsed.path.split("/")[3]), "Invoice-copy.pdf")
+                    return
                 if parsed.path == "/api/payments":
                     query = parse_qs(parsed.query)
                     self.send_json({
-                        "items": list_all_payments(self.conn(), billing_month=first(query, "billing_month") or None),
+                        "items": list_all_payments(self.conn(), billing_month=first(query, "billing_month") or None, by_received=first(query,"basis")=="received"),
                         "service_period_options": list_payment_service_period_options(self.conn()),
                     })
                     return
@@ -1300,6 +1343,7 @@ def make_handler(
                             survivor_id,
                             req.duplicate_person_id,
                             req.reason,
+                            preview_token=data.get("preview_token"),
                         )
                     )
                     return
@@ -1486,6 +1530,10 @@ def make_handler(
                     self.send_json(
                         stage_approved_sessions_to_monthly_drafts(self.conn(), session_ids=session_ids)
                     )
+                    return
+                if parsed.path.startswith("/api/invoices/") and parsed.path.endswith("/delivery-record"):
+                    from .billing_options import mark_delivery
+                    self.send_json(mark_delivery(self.conn(),parsed.path.split("/")[3],data))
                     return
                 if parsed.path == "/api/invoices/draft-packet-pdf":
                     invoice_ids = data.get("invoice_ids")
@@ -1999,12 +2047,16 @@ def make_handler(
                 f'<link rel="stylesheet" href="/static/review.css?v={css_version}" />',
                 1,
             )
+            from .billing_options import options
             bootstrap = json.dumps({"writeToken": launch_write_token}, ensure_ascii=False)
             bootstrap = bootstrap.replace("</", "<\\/")
-            bootstrap_script = f'<script nonce="{nonce}">window.__JORDANA_BOOTSTRAP__={bootstrap};</script>'
+            bootstrap_script = f'<script nonce="{nonce}">window.__JORDANA_BOOTSTRAP__={bootstrap};window.__JORDANA_FEATURES__={json.dumps(options())};</script>'
             marker = '<script src="/static/review.js"></script>'
             if marker in html:
-                versioned_script = f'<script src="/static/review.js?v={js_version}"></script>'
+                versioned_script = "\n    ".join(
+                    f'<script src="/static/{name}?v={js_version}"></script>'
+                    for name in ("js/earnings.js", "js/billing_tools.js", "review.js")
+                )
                 return html.replace(marker, f"{bootstrap_script}\n    {versioned_script}", 1)
             return f"{html}\n{bootstrap_script}\n"
 
