@@ -1,9 +1,9 @@
 {
   "enabled": true,
-  "version": "0.1.0.post48",
-  "release_label": "v0.1.0-test.48",
-  "commit": "b8377b92f90431b9d4ab8456aeefb9e9e1fb922f",
-  "sha256": "4ac47d2f716c927bac5742e2aa61de356d243fdf9520e0b436b02545c4a5af39",
-  "url": "https://github.com/BrokenFL/JordanaBilling/releases/download/v0.1.0-test.48/JordanaBilling-v0.1.0-test.48-b8377b92f904-macos-arm64.dmg",
-  "notes": "Review still opens first.\n\n\u2022 See year-to-date totals and compare months in Earnings & Reports.\n\u2022 Choose a saved payer or Self pay for each visit.\n\u2022 Save a service code or review duplicates in Clients.\n\u2022 Reprint a receipt with clearer totals and any credit remaining.\n\nSave any open work before updating.\n"
+  "version": "0.1.0.post49",
+  "release_label": "v0.1.0-test.49",
+  "commit": "1b5af58ea5f3b3e0a9dd857ced1ea6c4aaaa1705",
+  "sha256": "8d054bc2a5a24a2c990f5f03c5bae968634d1353c193987ce5702597a7f3760d",
+  "url": "https://github.com/BrokenFL/JordanaBilling/releases/download/v0.1.0-test.49/JordanaBilling-v0.1.0-test.49-1b5af58ea5f3-macos-arm64.dmg",
+  "notes": "Review is simpler. Save Session is back in Session Details.\n\n\u2022 Choose a payer for this session or for future sessions too.\n\u2022 Leave the service code blank for standard billing.\n\u2022 See monthly billing totals and unpaid approved visits.\n\u2022 Invoice drafts save changes automatically.\n\nSave any open work before updating.\n"
 }

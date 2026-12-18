@@ -61,7 +61,18 @@ release payload remains present.
 
 ## Current verified offer
 
-Test.45 (`0.1.0.post45`) is offered from clean source
+Test.49 (`0.1.0.post49`) is offered from clean source
+`1b5af58ea5f3b3e0a9dd857ced1ea6c4aaaa1705`. The public DMG has SHA-256
+`8d054bc2a5a24a2c990f5f03c5bae968634d1353c193987ce5702597a7f3760d`.
+The public download matched the local build. Both passed disk image, signature,
+payload and privacy checks. A disposable Test.48 upgrade verified the database
+backup, application startup, saved billing data and configuration. Separate
+checks preserved issued PDFs and credit while upgrading a draft. Use **Check
+for Updates → Update and restart** in the installed app.
+
+## Earlier verified offer
+
+Test.45 (`0.1.0.post45`) was offered from clean source
 `03ba27284dfcc0743a1722d60d3f168b594cfb5a`. Its publicly downloaded DMG has
 SHA-256 `d3b2e921b1468a6fbff7efac2e65953abf6016157235250788193335b711a8f0`.
 The public image passed the updater's checksum, signature, and payload checks.
