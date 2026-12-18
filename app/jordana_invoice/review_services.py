@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .appointment_ledger import list_appointment_ledger_page
 from .backfill import backfill_phase2
+from .billing_resolution import payer_for_later_visit, remember_payer
 from .calendar_preferences import classify_calendar, upsert_calendar_preference
 from .csv_reports import write_reports
 from .db import DatabaseBusyError, MANUAL_SESSION_IMPORT_ID, MANUAL_SESSION_SOURCE_ID
@@ -380,7 +381,9 @@ def eligible_bill_to_options(
           bp.billing_name,
           bp.organization_name,
           ca.account_id,
-          ca.account_name
+          ca.account_name,
+          (SELECT COUNT(DISTINCT m.person_id) FROM account_members m
+           WHERE m.account_id=ca.account_id) AS covered_count
         FROM account_members am
         JOIN client_accounts ca ON ca.account_id = am.account_id
         JOIN billing_parties bp ON bp.billing_party_id = ca.default_billing_party_id
@@ -414,6 +417,7 @@ def eligible_bill_to_options(
             "account_name": row["account_name"],
             "selected": row["billing_party_id"] == selected_billing_party_id,
             "source": "billing_relationship",
+            "exact_clients": row["covered_count"] == len(person_ids),
         })
     for participant in participants:
         person_id = participant.get("person_id")
@@ -789,19 +793,28 @@ def get_review_candidate(conn: sqlite3.Connection, candidate_id: str) -> dict[st
     if not row:
         return get_candidate_only(conn, candidate_id)
     participants = get_session_participants(conn, row["id"])
+    # A visit may already have been imported when the usual payer was chosen.
+    # Only prefill it when opened for review, never rewrite a set of bills.
+    if not conn.in_transaction and payer_for_later_visit(conn, row, participants):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            refresh_candidate_suggestions(conn, candidate_id)
+        row = {**dict(row), **dict(session_for_candidate(conn, candidate_id))}
     display_participants = participants
     all_null = participants and all(p.get("person_id") is None for p in participants)
     if (not display_participants or all_null) and not participants_were_explicitly_saved(conn, row["id"]):
         display_participants = proposed_participants_from_candidate(conn, row)
     readiness = review_readiness(conn, row, display_participants)
     effective_billing_party = get_billing_party(conn, readiness["effective_billing_party_id"])
-    from .billing_options import client_code
+    from .billing_options import client_codes
+    codes, legacy_code = client_codes(conn, display_participants)
     saved_billing_party = get_billing_party(conn, row["billing_party_id"])
     active_billing_party = saved_billing_party or effective_billing_party
     return {
         "session": {**dict(row), "authority_score": readiness["authority_score"], "authority_reasons": readiness["authority_reasons"]},
         "participants": display_participants,
-        "default_service_code": client_code(conn, display_participants),
+        "default_service_code": codes.get(str(row["approved_duration_minutes"] or row["duration_minutes"]), legacy_code),
+        "service_codes": codes,
         "account": get_account(conn, row["account_id"]),
         "account_members": get_account_members(conn, row["account_id"]),
         "billing_party": active_billing_party,
@@ -1404,7 +1417,7 @@ def approve_candidate(conn: sqlite3.Connection, candidate_id: str, payload: dict
         now = now_iso()
         from .billing_options import approved_code
         code = approved_code(conn, dict(session), get_session_participants(conn, session["id"]), payload)
-        conn.execute("UPDATE sessions SET invoice_service_code=?,service_code_client_id=NULL WHERE id=?", (code or None,session["id"]))
+        conn.execute("UPDATE sessions SET invoice_service_code=?,service_code_client_id=NULL,service_code_minutes=NULL WHERE id=?", (code or None,session["id"]))
         service = learn_service(conn, session["service_mode"] or "other", increment_usage=True)
         conn.execute(
             """
@@ -1529,6 +1542,9 @@ def save_relationship_section(conn: sqlite3.Connection, candidate_id: str, paylo
     now = now_iso()
     account_id = payload.get("account_id") or None
     participants = payload.get("participants", [])
+    future = payload.get("use_for_future_sessions") is True
+    if future and not payload.get("use_saved_relationship"):
+        raise ValueError("Choose a saved payer before setting a default.")
     if payload.get("use_saved_relationship"):
         # A payer switch must never add people to a relationship, replace the
         # session participants, or change the relationship's default payer.
@@ -1540,16 +1556,30 @@ def save_relationship_section(conn: sqlite3.Connection, candidate_id: str, paylo
                 or not any(option["account_id"] == account_id and option["billing_party_id"] == party_id
                            for option in eligible_bill_to_options(conn, current))):
             raise ValueError("This payer is no longer available for these clients. Reopen the visit and check Bill To.")
-        conn.execute("UPDATE sessions SET account_id=?, billing_party_id=?, updated_at=? WHERE id=?",
-                     (account_id, party_id, now, session["id"]))
-        refresh_candidate_suggestions(conn, candidate_id)
-        record_audit(conn, "session", session["id"], "saved_payer_selected",
-                     {"account_id": account_id, "billing_party_id": party_id})
-        conn.commit()
+        with conn:
+            if future:
+                remember_payer(conn, session, current, party_id, account_id)
+            conn.execute("UPDATE sessions SET account_id=?, billing_party_id=?, updated_at=? WHERE id=?",
+                         (account_id, party_id, now, session["id"]))
+            record_audit(conn, "session", session["id"], "saved_payer_selected",
+                         {"account_id": account_id, "billing_party_id": party_id, "use_for_future_sessions": future})
+            refresh_candidate_suggestions(conn, candidate_id)
         refresh_reports_after_commit(conn)
         return get_review_candidate(conn, candidate_id)
     if "participants" in payload and not participants:
         raise ValueError("Add or select at least one client before confirming Client(s).")
+    if participants and session["billing_party_id"] and (not account_id or account_id == session["account_id"]):
+        previous = {p["person_id"] for p in get_session_participants(conn, session["id"]) if p["person_id"]}
+        if previous and previous != {p.get("person_id") for p in participants} and conn.execute("""
+            SELECT 1 FROM audit_log WHERE entity_type='session' AND entity_id=?
+            AND action IN ('saved_payer_selected','usual_payer_prefilled','billing_section_saved') LIMIT 1
+        """, (session["id"],)).fetchone():
+            # Confirming a different group must not enroll them in the last
+            # group's account or reuse its prefilled payer.
+            account_id = None
+            payload = {**payload, "account_id": None, "default_billing_party_id": None, "billing_party_id": None}
+            conn.execute("UPDATE sessions SET account_id=NULL, billing_party_id=NULL WHERE id=?", (session["id"],))
+            session = session_for_candidate(conn, candidate_id)
     primary_person_id = payload.get("primary_person_id")
     if account_id:
         conn.execute("UPDATE sessions SET account_id = ?, updated_at = ? WHERE id = ?", (account_id, now, session["id"]))
@@ -1641,10 +1671,29 @@ def restore_explicit_nonclient_review(conn: sqlite3.Connection, candidate_id: st
 def save_billing_section(conn: sqlite3.Connection, candidate_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     init_db(conn)
     session = session_for_candidate(conn, candidate_id)
-    if session["review_status"] == "approved":
+    if session["review_status"] in ("approved", "excluded"):
         raise ValueError(
             "Approved sessions cannot change Bill To here. Use the correction or void/reissue workflow."
         )
+    if payload.get("use_for_future_sessions") is True:
+        current = get_session_participants(conn, session["id"])
+        current_ids = {p["person_id"] for p in current}
+        person_id = payload.get("bill_to_person_id")
+        party_id = payload.get("billing_party_id")
+        if (not current or {p.get("person_id") for p in payload.get("participants") or []} != current_ids
+                or (person_id and person_id not in current_ids) or bool(person_id) == bool(party_id)
+                or payload.get("billing_party")):
+            raise ValueError("Check the clients, payer and session date before saving a future payer.")
+        with conn:
+            if person_id:
+                party_id = billing_party_for_person(conn, person_id, commit=False)
+            remember_payer(conn, session, current, party_id, None)
+            conn.execute("UPDATE sessions SET account_id=NULL, billing_party_id=?, updated_at=? WHERE id=?",
+                         (party_id, now_iso(), session["id"]))
+            record_audit(conn, "session", session["id"], "billing_section_saved", {"payload": safe_payload(payload)})
+            refresh_candidate_suggestions(conn, candidate_id)
+        refresh_reports_after_commit(conn)
+        return get_review_candidate(conn, candidate_id)
     billing_party_id = payload.get("billing_party_id")
     if payload.get("bill_to_person_id"):
         billing_party_id = billing_party_for_person(conn, payload["bill_to_person_id"])
@@ -1693,8 +1742,8 @@ def save_billing_section(conn: sqlite3.Connection, candidate_id: str, payload: d
                 "UPDATE client_accounts SET default_billing_party_id = COALESCE(default_billing_party_id, ?), updated_at = ? WHERE account_id = ?",
                 (billing_party_id, now, session["account_id"]),
             )
-    refresh_candidate_suggestions(conn, candidate_id)
     record_audit(conn, "session", session["id"], "billing_section_saved", {"payload": safe_payload(payload)})
+    refresh_candidate_suggestions(conn, candidate_id)
     conn.commit()
     refresh_reports_after_commit(conn)
     return get_review_candidate(conn, candidate_id)
@@ -1708,7 +1757,6 @@ def save_session_draft(conn: sqlite3.Connection, candidate_id: str, payload: dic
     suggested_rate_cents = money_payload_to_cents(payload.get("suggested_rate"))
     duration = int(payload.get("approved_duration_minutes") or payload.get("duration_minutes") or session["duration_minutes"])
     service_mode = normalize_service_mode(payload.get("service_mode") or session["service_mode"])
-    service = learn_service(conn, service_mode, increment_usage=False)
     billing_session_type = validate_billing_session_type(
         payload.get("billing_session_type")
         or (session["billing_session_type"] if "billing_session_type" in session.keys() else None)
@@ -1738,6 +1786,15 @@ def save_session_draft(conn: sqlite3.Connection, candidate_id: str, payload: dic
     )
     rate_scope = payload.get("rate_scope") or "session_only"
     approved_source = approved_rate_source_for(session, approved_rate_cents, rate_scope)
+    visit_code_update = None
+    if "visit_service_code" in payload and session["review_status"] not in ("approved","excluded"):
+        from .billing_options import approved_code
+        participants = get_session_participants(conn, session["id"])
+        values = dict(session, appointment_status=appointment_status, billing_session_type=billing_session_type, approved_duration_minutes=duration)
+        code = approved_code(conn, values, participants, payload)
+        owner = participants[0]["person_id"] if len(participants)==1 and appointment_status=="completed" and billing_session_type!="custom" else None
+        visit_code_update = (code if owner else None, owner, duration if owner else None)
+    service = learn_service(conn, service_mode, increment_usage=False)
     conn.execute(
         """
         UPDATE sessions
@@ -1793,14 +1850,11 @@ def save_session_draft(conn: sqlite3.Connection, candidate_id: str, payload: dic
             session["id"],
         ),
     )
-    if "visit_service_code" in payload and session["review_status"] not in ("approved","excluded"):
-        from .billing_options import approved_code
-        participants = get_session_participants(conn, session["id"])
-        values = dict(session, appointment_status=appointment_status, billing_session_type=billing_session_type)
-        code = approved_code(conn, values, participants, payload)
-        owner = participants[0]["person_id"] if len(participants)==1 and appointment_status=="completed" and billing_session_type!="custom" else None
-        conn.execute("UPDATE sessions SET invoice_service_code=?,service_code_client_id=? WHERE id=?",
-                     (code if owner else None,owner,session["id"]))
+    if visit_code_update is not None:
+        conn.execute(
+            "UPDATE sessions SET invoice_service_code=?,service_code_client_id=?,service_code_minutes=? WHERE id=?",
+            (*visit_code_update, session["id"]),
+        )
     maybe_save_rate_scope(conn, session, payload, approved_rate_cents)
     refresh_candidate_suggestions(conn, candidate_id, preserve_approved_rate=True)
     record_audit(conn, "session", session["id"], "session_draft_saved", {"payload": safe_payload(payload)})
@@ -3180,7 +3234,14 @@ def update_person(conn: sqlite3.Connection, person_id: str, data: dict[str, Any]
                 now, person_id,
             ),
         )
-        if "invoice_service_code" in data:
+        if "invoice_service_codes" in data:
+            from .billing_options import duration_codes, enabled, service_code
+            if enabled("service_codes"):
+                codes = duration_codes(data["invoice_service_codes"])
+                legacy = None if codes else service_code(data.get("invoice_service_code", "")) or None
+                conn.execute("UPDATE people SET invoice_service_codes=?,invoice_service_code=? WHERE person_id=?",
+                             (json_dumps(codes) if codes else None, legacy, person_id))
+        elif "invoice_service_code" in data:
             from .billing_options import service_code, enabled
             if enabled("service_codes"):
                 conn.execute("UPDATE people SET invoice_service_code=? WHERE person_id=?",
@@ -3340,7 +3401,7 @@ def merge_preview(conn, survivor_id, duplicate_id):
         payments = conn.execute("""SELECT COUNT(*) FROM payments p JOIN billing_parties b USING(billing_party_id)
                        WHERE b.person_id=? AND b.billing_party_type='person' AND p.status='posted'""",(pid,)).fetchone()[0]
         records.append(dict(name=person["display_name"], code=person["person_code"], visits=count,
-                       service=person["invoice_service_code"] or "", invoices=len(item["invoices"]), payments=payments,
+                       service=person["invoice_service_codes"] or person["invoice_service_code"] or "", invoices=len(item["invoices"]), payments=payments,
                        groups=[r["account_name"] for r in item["accounts"]],
                        rates=[r["amount_cents"] for r in item["active_rate_exceptions"]+item["joint_rate_exceptions"]],
                        **client_account_summary(conn,pid)))
@@ -3395,8 +3456,10 @@ def merge_people(
         if merge_preview(conn, survivor_person_id, duplicate_person_id) != check:
             raise ValueError("Client records changed. Review them again before merging.")
         conn.execute("""UPDATE people SET invoice_service_code=COALESCE(NULLIF(invoice_service_code,''),
-                      (SELECT invoice_service_code FROM people WHERE person_id=?)) WHERE person_id=?""",
-                     (duplicate_person_id,survivor_person_id))
+                      (SELECT invoice_service_code FROM people WHERE person_id=?)),
+                      invoice_service_codes=COALESCE(invoice_service_codes,
+                      (SELECT invoice_service_codes FROM people WHERE person_id=?)) WHERE person_id=?""",
+                     (duplicate_person_id,duplicate_person_id,survivor_person_id))
         duplicate_sessions = conn.execute(
             "SELECT * FROM session_participants WHERE person_id = ?",
             (duplicate_person_id,),
@@ -5480,8 +5543,16 @@ def refresh_candidate_suggestions(
     now = now_iso()
     account_id = session["account_id"]
     billing_party_id = session["billing_party_id"]
+    usual = payer_for_later_visit(conn, session, participants)
+    if usual:
+        account_id, billing_party_id = usual["account_id"], usual["billing_party_id"]
+        conn.execute("UPDATE sessions SET account_id=?, billing_party_id=?, updated_at=? WHERE id=?",
+                     (account_id, billing_party_id, now, session["id"]))
+        record_audit(conn, "session", session["id"], "usual_payer_prefilled",
+                     {"default_id": usual["default_id"], "previous_party_id": session["billing_party_id"],
+                      "previous_account_id": session["account_id"]})
     from .billing_resolution import replacement_for_inactive_payer
-    replacement = replacement_for_inactive_payer(conn, session, participants)
+    replacement = None if usual else replacement_for_inactive_payer(conn, session, participants)
     if replacement:
         account_id, billing_party_id = replacement["account_id"], replacement["billing_party_id"]
         conn.execute("UPDATE sessions SET account_id=?, billing_party_id=?, updated_at=? WHERE id=?",
@@ -5701,7 +5772,10 @@ def apply_smart_prefill(conn: sqlite3.Connection) -> int:
             continue
         alias = aliases[0]
         now = now_iso()
-        if not session["account_id"] and alias["account_id"]:
+        if not session["account_id"] and alias["account_id"] and not conn.execute("""
+            SELECT 1 FROM audit_log WHERE entity_type='session' AND entity_id=?
+            AND action IN ('billing_section_saved', 'usual_payer_prefilled') LIMIT 1
+        """, (session["id"],)).fetchone():
             conn.execute(
                 "UPDATE sessions SET account_id = ?, updated_at = ? WHERE id = ?",
                 (alias["account_id"], now, session["id"]),
@@ -6287,8 +6361,20 @@ def _is_ambiguous_multi_person_title(value: str) -> bool:
     return any(token in lowered for token in _AMBIGUOUS_TITLE_TOKENS)
 
 
+def _alias_account(conn, session):
+    # A saved payer must follow the chosen scope, not spread through a calendar
+    # nickname. A null account preserves any earlier, independent alias link.
+    if session["account_id"] and conn.execute("""
+        SELECT 1 FROM audit_log WHERE entity_type='session' AND entity_id=?
+        AND action IN ('saved_payer_selected','usual_payer_prefilled') LIMIT 1
+    """, (session["id"],)).fetchone():
+        return None
+    return session["account_id"]
+
+
 def save_alias_after_approval(conn: sqlite3.Connection, session: sqlite3.Row, participants: list[dict[str, Any]]) -> None:
     person_id = next((p.get("person_id") for p in participants if p.get("person_id")), None)
+    alias_account = _alias_account(conn, session)
     for raw_alias in {
         text(session["raw_calendar_title"]),
         text(session["proposed_client_name"]),
@@ -6299,7 +6385,7 @@ def save_alias_after_approval(conn: sqlite3.Connection, session: sqlite3.Row, pa
                 conn,
                 raw_alias=raw_alias,
                 person_id=person_id,
-                account_id=session["account_id"],
+                account_id=alias_account,
                 classification="client_session",
                 service_mode=session["service_mode"],
                 approved=True,
@@ -6315,6 +6401,7 @@ def _save_aliases_for_participant_save(
     if len(confirmed) != 1:
         return
     person_id = confirmed[0]["person_id"]
+    alias_account = _alias_account(conn, session)
     for raw_alias in {
         text(session["raw_calendar_title"]),
         text(session["proposed_client_name"]),
@@ -6346,7 +6433,7 @@ def _save_aliases_for_participant_save(
             conn,
             raw_alias=raw_alias,
             person_id=person_id,
-            account_id=session["account_id"],
+            account_id=alias_account,
             classification="client_session",
             service_mode=session["service_mode"],
             approved=True,
@@ -6439,7 +6526,7 @@ def record_audit(conn: sqlite3.Connection, entity_type: str, entity_id: str, act
 
 
 def safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    blocked = {"api_key", "password", "secret", "token", "code_default", "visit_service_code", "invoice_service_code"}
+    blocked = {"api_key", "password", "secret", "token", "code_default", "visit_service_code", "invoice_service_code", "invoice_service_codes"}
     return {key: value for key, value in payload.items() if key.lower() not in blocked}
 
 

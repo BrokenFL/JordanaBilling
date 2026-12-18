@@ -20,12 +20,12 @@ duplicate-launch result, reinstall result, and remaining failure scenarios must
 still be recorded in `docs/TEST_MAC_ACCEPTANCE.md` before final production
 handoff.
 
-### Current Test Build Target — v0.1.0-test.48
+### Current Test Build Target — v0.1.0-test.49
 
 This is a controlled pilot/test release, not a final production release.
 
-- **Release label:** v0.1.0-test.48
-- **Python package/application version:** 0.1.0.post48
+- **Release label:** v0.1.0-test.49
+- **Python package/application version:** 0.1.0.post49
 - **DMG:** recorded in the GitHub release and the artifact `release_manifest.json`
 - **Manifest commit:** recorded in the GitHub release and the artifact `release_manifest.json`
 - **source_tree_dirty:** false
@@ -36,11 +36,15 @@ This is a controlled pilot/test release, not a final production release.
 - **hdiutil verify:** required before publication
 - **Private-file scan:** no `.env`, SQLite, or PDF files found
 - **contains_private_data:** false
-- **Wheelhouse includes:** exact `jordana_invoice-0.1.0.post48` wheel plus pinned production dependencies
+- **Wheelhouse includes:** exact `jordana_invoice-0.1.0.post49` wheel plus pinned production dependencies
 - **Local browser smoke:** required before publication
 - **Unit tests:** required before publication
 - **Temporary-DB acceptance test:** required before publication (operational database untouched)
 - **Privacy and Git safety checks:** required before publication
+
+Test.49 simplifies Review and invoice drafts, adds one-time and future payer
+choices, supports optional service codes by duration and separates the amounts
+on finalized bills from earnings on approved visits.
 
 Test.48 adds earnings comparisons, saved payer choices, service codes, duplicate
 client checks, sent dates and updated print layouts. Advanced calendar recovery

@@ -453,12 +453,14 @@ def parse_save_relationship_section_request(payload: Any) -> SaveSectionRequest:
     """Parse and validate a save-relationship section request payload.
 
     Accepted fields: participants (list of dicts), account_id,
-    primary_person_id, default_billing_party_id, billing_party_id, use_saved_relationship.
+    primary_person_id, default_billing_party_id, billing_party_id, use_saved_relationship,
+    use_for_future_sessions.
     """
     data = _require_object(payload)
 
     _optional_list_of_dicts(data, "participants")
     _optional_bool(data, "use_saved_relationship")
+    _optional_bool(data, "use_for_future_sessions")
     _optional_nonempty_str(data, "account_id")
     _optional_nonempty_str(data, "primary_person_id")
     _optional_nonempty_str(data, "default_billing_party_id")
@@ -471,7 +473,7 @@ def parse_save_billing_section_request(payload: Any) -> SaveSectionRequest:
     """Parse and validate a save-billing section request payload.
 
     Accepted fields: billing_party_id, bill_to_person_id, billing_party (dict),
-    detach_account.
+    detach_account, use_for_future_sessions.
     """
     data = _require_object(payload)
 
@@ -479,6 +481,8 @@ def parse_save_billing_section_request(payload: Any) -> SaveSectionRequest:
     _optional_nonempty_str(data, "bill_to_person_id")
     _optional_dict(data, "billing_party")
     _optional_bool(data, "detach_account")
+    _optional_bool(data, "use_for_future_sessions")
+    _optional_list_of_dicts(data, "participants")
 
     return SaveSectionRequest(payload=data)
 
@@ -680,6 +684,9 @@ def parse_update_person_request(payload: Any) -> UpdatePersonRequest:
     _optional_str(data, "last_name")
     _optional_str(data, "preferred_name")
     _optional_str(data, "invoice_service_code")
+    if "invoice_service_codes" in data:
+        from .billing_options import duration_codes
+        duration_codes(data["invoice_service_codes"])
     _optional_bool(data, "use_dr_on_invoices")
     _optional_str(data, "person_code")
     _optional_str(data, "billing_email")
@@ -1381,6 +1388,7 @@ def parse_update_invoice_draft_request(payload: Any) -> UpdateInvoiceDraftReques
     _optional_str(data, "billing_month")
     _optional_str(data, "bill_to_party_id")
     _optional_str_choice(data, "delivery_method", _DELIVERY_METHODS)
+    _optional_int_not_bool(data, "expected_revision")
     _optional_str_choice(data, "delivery_method_scope", {"invoice_only", "billing_details"})
     _optional_str(data, "notes")
     _optional_int_not_bool(data, "supplement_sequence")
@@ -1510,6 +1518,7 @@ def parse_update_invoice_filing_owner_request(payload: Any) -> UpdateInvoiceFili
     _optional_str(data, "person_id")
     _optional_str(data, "filing_owner_kind")
     _optional_str(data, "filing_owner_record_id")
+    _optional_int_not_bool(data, "expected_revision")
     return UpdateInvoiceFilingOwnerRequest(payload=data)
 
 

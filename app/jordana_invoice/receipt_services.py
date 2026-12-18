@@ -343,6 +343,9 @@ def _allocation_snapshot(conn: sqlite3.Connection, alloc: dict[str, Any]) -> dic
         participants = line["participants_snapshot"] or ""
         description = line["description_snapshot"] or line["service_name_snapshot"] or description
         duration_minutes = line["duration_minutes"]
+    code_only = bool(line["code_only"]) if line else bool(session["invoice_service_code"])
+    if code_only:
+        duration_minutes = None
     if not participants:
         participants = _session_participant_names(conn, session["id"])
     charge_cents = int(line["line_amount_cents"] if line else (session["rate_cents_snapshot"] or session["approved_rate_cents"] or 0))
@@ -381,6 +384,7 @@ def _allocation_snapshot(conn: sqlite3.Connection, alloc: dict[str, Any]) -> dic
         "service_date_display": format_long_date(session["session_date"]),
         "participants_display": participants,
         "description_display": description,
+        "code_only": code_only,
         "duration_display": f"{int(duration_minutes)} min" if duration_minutes is not None else "",
         "amount_cents": alloc["amount_cents"],
         "credit_cents": alloc["credit_cents"],

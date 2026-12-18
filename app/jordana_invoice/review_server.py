@@ -94,7 +94,6 @@ from .invoice_services import (
     add_sessions_to_draft,
     create_invoice_draft,
     start_invoice_correction,
-    delete_invoice_draft,
     eligible_sessions,
     finalize_invoice,
     get_business_profile,
@@ -403,9 +402,14 @@ def is_safe_validation_error(error: Exception) -> bool:
     if isinstance(error, ValueError):
         msg = str(error)
         safe_messages = {
+            "Check the clients, payer and session date before saving a future payer.",
+            "Choose a saved payer before setting a default.",
             "Enter only the service code, up to 30 letters, digits, spaces, slashes or hyphens.",
             "The client changed. Reopen the visit to check the service code.",
             "The default code changed. Reopen the visit to check the service code.",
+            "Check the service codes and session lengths.",
+            "Enter a session length between 1 and 1440 minutes.",
+            "This draft changed. Reopen the invoice before making edits.",
             "Client records changed. Review them again before merging.",
             "Choose two active client records.",
             "The service codes differ. Check the client profiles and clear the outdated code first.",
@@ -1691,7 +1695,7 @@ def make_handler(
                         self.send_json(remove_line_from_draft(self.conn(), invoice_id, req.invoice_line_item_id))
                         return
                     if action == "delete-draft":
-                        self.send_json(delete_invoice_draft(self.conn(), invoice_id))
+                        self.send_json({"error": "Draft deletion is disabled."}, status=403)
                         return
                     if action == "preview-finalize":
                         req = parse_preview_finalize_request(data)
@@ -1720,6 +1724,7 @@ def make_handler(
                             payload.get("person_id"),
                             owner_kind=payload.get("filing_owner_kind"),
                             owner_id=payload.get("filing_owner_record_id"),
+                            expected_revision=payload.get("expected_revision"),
                         ))
                         return
                     if action == "document-action":

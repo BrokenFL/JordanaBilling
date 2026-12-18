@@ -330,7 +330,8 @@ def build_invoice_render_model(
             "service_date_display": format_long_date(line.get("service_date")),
             "participants_display": line.get("participants_snapshot") or "",
             "description_display": line.get("description_snapshot") or line.get("service_name_snapshot") or "",
-            "duration_display": (
+            "code_only": bool(line.get("code_only")),
+            "duration_display": "" if line.get("code_only") else (
                 f"{int(line['duration_minutes'])} min"
                 if line.get("duration_minutes") is not None
                 else "-"
@@ -557,13 +558,16 @@ def build_print_preview_html(
         logo_html = f'<img src="{_esc(render["logo_data_uri"])}" alt="Logo" style="max-width:1.25in;max-height:0.87in;">'
     sender_lines = "".join(f"<div>{_esc(line)}</div>" for line in (render.get("sender_lines") or []) if line)
     bill_to_lines = "".join(f"<div>{_esc(line)}</div>" for line in (render.get("bill_to_lines") or []) if line)
+    show_duration = not render.get("lines") or any(not ln.get("code_only") for ln in render["lines"])
+    duration_header = "<th>Duration</th>" if show_duration else ""
+    label_span = 4 if show_duration else 3
     line_rows = "".join(
         f"<tr><td>{_esc(ln.get('service_date_display'))}</td>"
         f"<td class=\"{_print_cell_class(ln.get('participants_display'), 'participants')}\">"
         f"{_esc(ln.get('participants_display'))}</td>"
         f"<td class=\"{_print_cell_class(ln.get('description_display'), 'service')}\">"
         f"{_esc(ln.get('description_display'))}</td>"
-        f"<td>{_esc(ln.get('duration_display'))}</td>"
+        + (f"<td>{_esc(ln.get('duration_display'))}</td>" if show_duration else "") +
         f"<td style=\"text-align:right\">{_esc(ln.get('amount_display'))}</td></tr>"
         for ln in (render.get("lines") or [])
     )
@@ -593,7 +597,7 @@ def build_print_preview_html(
         due_label = "PAID IN FULL" if render.get("suppress_payment_instructions") else "TOTAL AMOUNT DUE"
         for label, amount in rows:
             summary_rows_html += (
-                f'<tr><td colspan="4" style="text-align:right">{_esc(label)}</td>'
+                f'<tr><td colspan="{label_span}" style="text-align:right">{_esc(label)}</td>'
                 f'<td style="text-align:right">{_esc(amount)}</td></tr>'
             )
         if payment:
@@ -603,13 +607,13 @@ def build_print_preview_html(
             )
             if payment["credit_display"]:
                 summary_rows_html += (
-                    f'<tr class="credit"><td colspan="4">Credit for Future Visits</td>'
+                    f'<tr class="credit"><td colspan="{label_span}">Credit for Future Visits</td>'
                     f'<td>{_esc(payment["credit_display"])}</td></tr>'
                 )
         else:
             summary_rows_html += (
                 f'<tr style="border-top:1pt solid #102A43;border-bottom:none;">'
-                f'<td colspan="4" style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">{due_label}</td>'
+                f'<td colspan="{label_span}" style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">{due_label}</td>'
                 f'<td style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">'
                 f'{_esc(summary["total_amount_due_display"])}</td></tr>'
             )
@@ -637,7 +641,7 @@ def build_print_preview_html(
     else:
         summary_rows_html = (
             f'<tr style="border-top:1pt solid #102A43;border-bottom:none;">'
-            f'<td colspan="4" style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">'
+            f'<td colspan="{label_span}" style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">'
             f'{_esc(render.get("total_label") or "TOTAL DUE")}</td>'
             f'<td style="text-align:right;font-weight:bold;font-size:13pt;padding:9px 5px;border-bottom:none;">'
             f'{_esc(render.get("total_display"))}</td></tr>'
@@ -703,7 +707,7 @@ def build_print_preview_html(
     </div>
   </div>
   <div class="bill-to"><strong>BILL TO</strong>{bill_to_lines}</div>
-  <table class="invoice-print-table"><thead><tr><th>Date</th><th>Participants</th><th>Service</th><th>Duration</th><th style="text-align:right">Amount</th></tr></thead>
+  <table class="invoice-print-table"><thead><tr><th>Date</th><th>Participants</th><th>Service</th>{duration_header}<th style="text-align:right">Amount</th></tr></thead>
   <tbody>{line_rows}{summary_rows_html}</tbody></table>
   {prior_note_html}
   <div class="payment-section" {'hidden' if render.get("suppress_payment_instructions") else ''}>

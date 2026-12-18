@@ -485,15 +485,15 @@ async function calendarMonths(select, month) {
 }
 
 function summaryMoney(value) {
-  return money(centString(Number(value) || 0));
+  return dollars(Number(value) || 0);
 }
 
 function renderFinancialSummary(data) {
   const values = {
     invoiceBillableValue: data.total_billable_cents,
     invoiceInvoicedValue: data.total_invoiced_cents,
-    paymentsReceivedValue: data.payments_received_for_month_cents,
-    paymentsAppliedValue: data.payments_applied_cents,
+    paymentsBilledValue: data.total_invoiced_cents,
+    paymentsReceivedValue: data.received_on_invoices_cents,
     paymentsOutstandingValue: data.outstanding_cents,
   };
   Object.entries(values).forEach(([id, value]) => {
@@ -509,7 +509,7 @@ async function loadFinancialSummary() {
   const cards = $(payments ? "paymentsSummaryCards" : "invoiceSummaryCards");
   cards.hidden = false;
   state.financialSummary.month = month;
-  if (payments) await refreshCredits();
+  if (payments) refreshCredits().catch(() => { $("payerCredits").hidden = true; });
   if (month !== state.financialSummary.month) return;
   try {
     const data = await api(month ? `/api/financial-summary?month=${encodeURIComponent(month)}` : "/api/financial-summary?all=1");
@@ -517,8 +517,9 @@ async function loadFinancialSummary() {
     state.financialSummary.data = data;
     renderFinancialSummary(data);
   } catch (_) {
+    if (state.financialSummary.month !== month) return;
     state.financialSummary.data = null;
-    ["invoiceBillableValue", "invoiceInvoicedValue", "paymentsReceivedValue", "paymentsAppliedValue", "paymentsOutstandingValue"].forEach(id => {
+    ["invoiceBillableValue", "invoiceInvoicedValue", "paymentsReceivedValue", "paymentsBilledValue", "paymentsOutstandingValue"].forEach(id => {
       const node = $(id);
       if (node) node.textContent = "Unavailable";
     });
@@ -577,7 +578,7 @@ function renderRows(items, total) {
   $("resultCount").textContent = `Showing ${items.length ? state.offset + 1 : 0} to ${state.offset + items.length} of ${total} results`;
   $("candidateRows").innerHTML = items.length ? items.map(item => `
     <tr data-id="${escapeAttr(item.candidate_id)}" class="${state.selected === item.candidate_id ? "selected" : ""}">
-      <td class="status-cell"><span class="dot ${statusColor(item.status, item.classification)}"></span>${calendarBadge(item)}<small class="subline">${reviewReason(item)}</small></td>
+      <td class="status-cell"><span role="img" aria-label="${escapeAttr(reviewReason(item))}" class="dot ${statusColor(item.status, item.classification)}"></span>${calendarBadge(item)}</td>
       <td class="date-cell">${fmt(item.date)}</td>
       <td class="day-cell">${escapeHtml(shortWeekday(item.date))}</td>
       <td class="time-cell">${fmt(item.time)}</td>
@@ -643,22 +644,20 @@ function renderInspector(data) {
   const rateChanged = currentRate !== suggestedRate && currentRate !== "";
   const attendanceOutcome = s.appointment_status === "scheduled" ? "completed" : (s.appointment_status || "completed");
   const showCancellation = ["late_cancellation", "timely_cancellation", "cancelled", "no_show"].includes(attendanceOutcome);
-  const showSessionSave = !reviewLocked && !sessionLocked && (sessionEditing || !readiness.session_ready || state.dirty.has("session"));
-  const showRelationshipSave = !readiness.clients_ready || state.dirty.has("relationship");
+  const codes = data.service_codes || {};
+  const hasCodes = Object.keys(codes).length > 0;
   const singleClient = state.participants.length === 1 ? state.participants[0].person_id : null;
   const showCode = featureOn("service_codes") && !sessionLocked && !reviewLocked && !showCancellation &&
-    singleClient && singleClient===data.participants?.[0]?.person_id && data.default_service_code && s.billing_session_type!=="custom";
-  const selectedCode = state.visitCode?.client===singleClient && state.visitCode?.session===s.id ?
-    state.visitCode.value : (s.service_code_client_id===singleClient ? s.invoice_service_code : data.default_service_code);
+    singleClient && singleClient === data.participants?.[0]?.person_id && (hasCodes || data.default_service_code);
+  const savedCodeMatches = s.service_code_client_id === singleClient &&
+    (!hasCodes || s.service_code_minutes === (s.approved_duration_minutes || s.duration_minutes));
+  const confirmedCode = showCode && s.billing_session_type !== "custom"
+    ? (savedCodeMatches ? s.invoice_service_code : data.default_service_code) : "";
+  const showSessionSave = !reviewLocked && !sessionLocked && (sessionEditing || !readiness.session_ready || state.dirty.has("session"));
   const selfSelected = singleClient && effectiveBillingParty?.billing_party_type === "person" && effectiveBillingParty.person_id === singleClient;
   const savedPayers = (data.bill_to_options || []).filter(o =>
     o.account_id && !(singleClient && o.billing_party_type === "person" && o.person_id === singleClient));
-  const payerButtons = (featureOn("saved_payers") ? savedPayers : []).map(option => {
-    const selected = option.account_id === s.account_id && option.billing_party_id === effectiveBillingParty?.billing_party_id;
-    const name = option.organization_name || option.billing_name;
-    const duplicate = savedPayers.some(o => o !== option && (o.organization_name || o.billing_name) === name);
-    return `<button type="button" data-saved-payer="${escapeAttr(option.account_id)}" aria-pressed="${selected}">${fmt(name)}${duplicate ? ` · ${fmt(option.account_name)}` : ""}</button>`;
-  }).join("");
+  const payerButtons = featureOn("saved_payers") ? savedPayerButtons(savedPayers, s, effectiveBillingParty) : "";
   const confirmedDuration = s.custom_duration_minutes || s.approved_duration_minutes || s.duration_minutes;
   const confirmedRate = centString(firstPresent(s.approved_rate_cents, s.suggested_rate_cents));
   const paidAtSessionPayment = data.paid_at_session_payment || null;
@@ -703,11 +702,10 @@ function renderInspector(data) {
     </section>`}
 
     <fieldset class="review-values" ${reviewLocked ? "disabled" : ""}>
-    <section class="section">
-      <div class="section-title-row"><h3>Clients in this session</h3><span class="save-state" id="relationshipState">${clientsEditing ? "Editing" : readiness.clients_ready ? "Confirmed" : "Needs review"}</span></div>
-      <div class="help">Clients attending this session</div>
+    <section class="section${readiness.clients_ready && !clientsEditing ? " confirmed-clients" : ""}">
+      <div class="section-title-row"><h3>Clients in this session</h3><span class="save-state" id="relationshipState">${clientsEditing ? "Editing" : readiness.clients_ready ? "" : "Needs review"}</span></div>
       ${readiness.clients_ready && !clientsEditing
-        ? `<div class="relationship-summary success"><strong>Confirmed</strong><div>${state.participants.map(p => fmt(p.display_name || p.participant_name)).join(", ")}</div></div>`
+        ? `<strong class="review-client-names">${state.participants.map(p => fmt(p.display_name || p.participant_name)).join(", ")}</strong>`
         : `<div class="chips" id="participantChips"></div>
            <div class="combobox"><input id="personInput" placeholder="Search or add a client..."><button class="mini" id="addPerson">+</button></div>
            <div id="personSearchResults" class="person-search-results" hidden></div>
@@ -721,11 +719,11 @@ function renderInspector(data) {
     </section>
 
     <section class="section">
-      <div class="section-title-row"><h3>Bill to</h3><span class="save-state" id="billingState" aria-live="polite">${billingLocked || clientsEditing ? "" : readiness.billing_ready ? "Selected for this visit" : "Choose payer"}</span></div>
+      <div class="section-title-row bill-to-title"><h3>Bill to</h3><span class="save-state" id="billingState" aria-live="polite">${billingLocked || clientsEditing ? "" : readiness.billing_ready ? "" : "Choose payer"}</span></div>
       ${billingLocked || clientsEditing
         ? `<div class="readonly-note">Confirm Client(s) first.</div>`
-        : `${billToSummary(data)}
-           ${reviewLocked ? "" : `<div class="help">Choose who receives the invoice for this visit.</div>
+        : `${reviewLocked || (!selfSelected && (!payerButtons || !savedPayers.some(p => p.billing_party_id === effectiveBillingParty?.billing_party_id))) ? billToSummary(data) : ""}
+           ${reviewLocked ? "" : `
            <div class="inline-actions payer-choices" role="group" aria-label="Bill to for this visit">
              ${singleClient ? `<button type="button" id="setSelfPayBtn" aria-pressed="${Boolean(selfSelected)}">Self pay</button>` : ""}
              ${payerButtons}
@@ -736,12 +734,11 @@ function renderInspector(data) {
     </section>
 
     <section class="section">
-      <div class="section-title-row"><h3>Session Details</h3><span class="save-state" id="sessionState">${state.dirty.has("session") ? "Unsaved changes" : sessionLocked ? "" : readiness.session_ready ? "Confirmed" : "Needs review"}</span></div>
-      ${showCode ? `<label class="field">Service code for this visit<input id="visitServiceCode" maxlength="30" value="${escapeAttr(selectedCode)}" placeholder="Psychotherapy Session"><small>Clear for standard wording on this visit only.</small></label>` : ""}
+      <div class="section-title-row"><h3>Session Details</h3><span class="save-state" id="sessionState">${state.dirty.has("session") ? "Unsaved changes" : sessionLocked || readiness.session_ready ? "" : "Needs review"}</span></div>
       ${sessionLocked
         ? `<div class="readonly-note">${!readiness.clients_ready ? "Confirm Client(s) first." : "Confirm Bill To first."}</div>`
         : readiness.session_ready && !sessionEditing
-          ? `<div class="relationship-summary success"><strong>Confirmed</strong><div>${userFacingSessionLabel(s.billing_session_type || mapLegacyToType(s), s.appointment_status, s.custom_service_description || "")} • ${fmt(confirmedDuration)} min • ${money(confirmedRate)}</div>${paidAtSessionSummary}</div>
+          ? `<div class="relationship-summary success"><strong>Confirmed</strong><div>${userFacingSessionLabel(s.billing_session_type || mapLegacyToType(s), s.appointment_status, s.custom_service_description || "")} • ${fmt(confirmedDuration)} min • ${money(confirmedRate)}${confirmedCode ? " • " + fmt(confirmedCode) : ""}</div>${paidAtSessionSummary}</div>
              <div class="inline-actions"><button id="changeSessionBtn">Change</button></div>`
           : `<div class="field-grid">
                <label class="field">Session Type<select id="billingTypeInput">${billingTypeOptions(s.billing_session_type || mapLegacyToType(s))}</select></label>
@@ -751,10 +748,10 @@ function renderInspector(data) {
                <label class="field" id="customCodeField" ${s.billing_session_type === "custom" ? "" : "hidden"}>Custom Code<input id="customCodeInput" value="${escapeAttr(s.custom_service_code || "")}"></label>
                <label class="field">Attendance Outcome<select id="attendanceOutcomeInput">${attendanceOutcomeOptions(attendanceOutcome)}</select></label>
                ${showCancellation ? `<label class="field">Cancellation Billing<select id="billingTreatmentInput">${cancellationBillingOptions(s.billing_treatment || "unresolved", attendanceOutcome)}</select></label>` : ""}
-               <label class="field" id="sessionRateField">Charge for this visit<input id="approvedRateInput" value="${escapeAttr(currentRate)}" data-suggested-rate="${escapeAttr(suggestedRate)}" data-scheduled-rate="${escapeAttr(scheduledRate)}"><span class="help" id="sessionRateHelp">This is the amount billed when you approve. It applies to this visit only unless you save a future rate.</span></label>
+               <label class="field" id="sessionRateField">Rate for this session<input id="approvedRateInput" value="${escapeAttr(currentRate)}" data-suggested-rate="${escapeAttr(suggestedRate)}" data-scheduled-rate="${escapeAttr(scheduledRate)}"><span class="help" id="sessionRateHelp">This visit only unless you save a future rate.</span></label>
                <label class="field" id="customCancellationFeeField" hidden>Custom late-cancellation fee ($)<input id="customCancellationFeeInput" inputmode="decimal" value="${escapeAttr(customCancellationFee)}"><span class="help">Enter the amount to charge for this cancellation.</span></label>
-               <span class="help field wide" id="sessionRatePreview"></span>
                <label class="field">Payment Handling<select id="paymentInput"><option value="unpaid" ${s.payment_status === "unpaid" ? "selected" : ""}>Invoice billing</option><option value="paid_at_session" ${s.payment_status === "paid_at_session" ? "selected" : ""}>Paid at session</option></select></label>
+               ${showCode ? `<label class="field" id="visitCodeField">Service code (optional)<input id="visitServiceCode" maxlength="30" autocomplete="off" placeholder="Standard billing"></label>` : ""}
                <div class="field wide" id="paidAtSessionSection" ${s.payment_status === "paid_at_session" ? "" : "hidden"} style="background: rgba(0,0,0,0.02); padding: 12px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.1); margin-top: 8px;">
                  <h4 style="margin: 0 0 8px 0;">Paid at Session Details</h4>
                  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;">
@@ -765,6 +762,7 @@ function renderInspector(data) {
                    <label class="field">Admin Note<input id="paymentNoteInput" placeholder="Optional" value="${escapeAttr(paidAtSessionPayment?.administrative_note || "")}"></label>
                  </div>
                </div>
+               <span class="help field wide" id="sessionRatePreview"></span>
                <details class="field wide" id="advancedReviewDetails"><summary>Advanced Review</summary><div class="field-grid">
                  <label class="field">Appointment Method<span class="readonly-value">${appointmentMethodLabel(s.appointment_method || s.service_mode)}</span></label>
                </div></details>
@@ -778,15 +776,15 @@ function renderInspector(data) {
                    ? '<label class="checkbox-field wide"><input type="checkbox" id="saveFutureJointRate"><span>Save as the future rate for these clients together</span></label>'
                    : '<div class="help">Future defaults can be managed in Rate Card after the clients are confirmed.</div>'}
              </div>` : ""}
-             `}
+             <div class="inline-actions">${showSessionSave ? '<button id="saveSessionBtn" class="save">Save Session</button>' : ""}</div>`}
     </section>
 
     <section class="section">
       <details>
         <summary class="section-summary">Shared billing and relationships</summary>
         <div id="relationshipEditor" class="drawer"></div>
+        <div class="hint">Suggestion reasons: ${(s.authority_reasons || []).map(escapeHtml).join(", ") || safeList(s.review_reasons).map(escapeHtml).join(" ") || escapeHtml(s.explanation) || "Calendar title matched the parser pattern."}</div>
       </details>
-      <div class="hint">Suggestion reasons: ${(s.authority_reasons || []).map(escapeHtml).join(", ") || safeList(s.review_reasons).map(escapeHtml).join(" ") || escapeHtml(s.explanation) || "Calendar title matched the parser pattern."}</div>
     </section>
 
     <section class="section">
@@ -796,7 +794,6 @@ function renderInspector(data) {
 
     </fieldset>
     <div class="actions">
-      ${showSessionSave ? '<button id="saveSessionBtn" class="save">Save visit details</button>' : ""}
       ${isSession && !reviewLocked && readiness.all_ready && !isFutureAppointment(s) ? '<button class="approve" id="approveBtn">Approve Session</button>' : ""}
       ${isSession && !reviewLocked && readiness.all_ready && isFutureAppointment(s) ? '<button class="approve" id="approveBtn" disabled>Approve Session</button><div class="readonly-note" id="futureAppointmentNote">' + escapeHtml(futureAppointmentMessage(s)) + '</div>' : ""}
       ${!reviewLocked ? '<button id="duplicateBtn">Mark Duplicate</button><button class="danger" id="excludeBtn">Exclude / Not Billable</button>' : ""}
@@ -852,8 +849,10 @@ function wireInspector() {
       }
     }
   };
-  if ($("visitServiceCode")) $("visitServiceCode").oninput = event=>{
-    state.visitCode={client:state.detail.participants[0].person_id,session:state.detail.session.id,value:event.target.value};
+  if ($("visitServiceCode")) $("visitServiceCode").oninput = event => {
+    const field = event.target;
+    state.visitCode = {client:state.detail.participants[0].person_id, session:state.detail.session.id,
+      minutes: field.dataset.minutes, value: field.value};
     markDirty("session");
   };
   if ($("changeClientsBtn")) $("changeClientsBtn").onclick = () => { state.editSteps.clients = true; markDirty("relationship"); renderInspector(state.detail); };
@@ -862,7 +861,7 @@ function wireInspector() {
   document.querySelectorAll("[data-saved-payer]").forEach(button => {
     button.onclick = () => {
       const option = state.detail.bill_to_options.find(o => o.account_id === button.dataset.savedPayer);
-      if (option) return switchVisitPayer("save-relationship", {
+      if (option) return choosePayerScope(option.organization_name || option.billing_name, "save-relationship", {
         use_saved_relationship: true,
         account_id: option.account_id,
         billing_party_id: option.billing_party_id,
@@ -907,6 +906,7 @@ function wireInspector() {
     const session = state.detail?.session;
     if (!session) return;
     const nextOutcome = $("attendanceOutcomeInput").value;
+    const draft = collectSessionDraftValues();
     session.appointment_status = nextOutcome === "completed" ? "completed" : nextOutcome;
     if (nextOutcome !== "late_cancellation") {
       session.billing_treatment = nextOutcome === "completed" ? "billable" : "unresolved";
@@ -916,12 +916,44 @@ function wireInspector() {
     }
     markDirty("session");
     renderInspector(state.detail);
+    if ($("durationChoiceInput")) {
+      $("durationChoiceInput").value = draft.duration_choice;
+      $("customDurationInput").value = draft.custom_duration_minutes ?? "";
+      $("billingTypeInput").value = draft.billing_session_type;
+      $("customDescInput").value = draft.custom_service_description;
+      $("customCodeInput").value = draft.custom_service_code;
+      syncSessionCustomFields();
+      updateSessionRatePreview();
+    }
   });
   syncSessionCustomFields();
   updateSessionRatePreview();
 }
 
+function syncVisitCode() {
+  const input = $("visitServiceCode");
+  if (!input) return;
+  const data = state.detail, s = data.session;
+  const client = data.participants[0].person_id;
+  const minutes = $("durationChoiceInput").value === "custom"
+    ? $("customDurationInput").value : $("durationChoiceInput").value;
+  const byLength = Object.keys(data.service_codes || {}).length > 0;
+  const hidden = $("billingTypeInput").value === "custom" || $("attendanceOutcomeInput").value !== "completed";
+  $("visitCodeField").hidden = hidden;
+  input.disabled = hidden;
+  if (hidden) return;
+  if (minutes !== input.dataset.minutes) {
+    input.dataset.minutes = minutes;
+    input.dataset.default = byLength ? data.service_codes[minutes] || "" : data.default_service_code;
+    const dirty = state.visitCode;
+    const stored = s.service_code_client_id === client && (!byLength || String(s.service_code_minutes) === minutes);
+    input.value = dirty?.session === s.id && dirty.client === client && dirty.minutes === minutes
+      ? dirty.value : stored ? s.invoice_service_code : input.dataset.default;
+  }
+}
+
 function syncSessionCustomFields() {
+  syncVisitCode();
   const billingType = $("billingTypeInput")?.value;
   const durationChoice = $("durationChoiceInput")?.value;
   const attendanceOutcome = $("attendanceOutcomeInput")?.value || state.detail?.session?.appointment_status || "completed";
@@ -1030,6 +1062,30 @@ function renderParticipantChips() {
 
 function confirmedSessionClients() {
   return state.participants.filter(p => p.person_id);
+}
+
+// Group by payer identity, never by the label printed on the button.
+function savedPayerButtons(options, session, party) {
+  const groups = new Map();
+  for (const option of options) {
+    const key = option.billing_party_type === "person" && option.person_id
+      ? "person:" + option.person_id : "party:" + option.billing_party_id;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(option);
+  }
+  const label = o => o.organization_name || o.billing_name;
+  return [...groups.values()].map(group => {
+    const current = group.find(o => o.account_id === session.account_id && o.billing_party_id === party?.billing_party_id);
+    const exact = group.filter(o => o.exact_clients);
+    const selected = current || (exact.length === 1 ? exact[0] : group.length === 1 ? group[0] : null);
+    const name = label(group[0]);
+    const duplicate = [...groups.values()].some(g => g !== group && label(g[0]) === name);
+    const button = (o, title) => `<button type="button" data-saved-payer="${escapeAttr(o.account_id)}" aria-pressed="${o === current || (!current && o.billing_party_id === party?.billing_party_id)}">${fmt(title)}</button>`;
+    if (selected) return button(selected, duplicate ? name + " · " + selected.account_name : name);
+    // No unique relationship covers exactly this visit. Do not guess a rate or a billing account.
+    return `<details><summary>${fmt(name)}</summary>Choose the billing setup for this visit.
+      <div class="inline-actions">${group.map(o => button(o, o.account_name)).join("")}</div></details>`;
+  }).join("");
 }
 
 function billToClientOptions(data) {
@@ -1453,7 +1509,7 @@ async function saveBillingSection() {
   const payload = selectedValue.startsWith("party:")
     ? { billing_party_id: selectedValue.slice("party:".length) }
     : { bill_to_person_id: selectedValue };
-  await switchVisitPayer("save-billing", payload);
+  choosePayerScope($("billToClientSelect").selectedOptions[0].textContent, "save-billing", payload);
 }
 
 async function saveSelfPayBilling() {
@@ -1462,10 +1518,43 @@ async function saveSelfPayBilling() {
   if (clients.length !== 1 || !clients[0].person_id) {
     return alert("Self pay needs exactly one confirmed client in this session.");
   }
-  await switchVisitPayer("save-billing", {
+  choosePayerScope("Self pay", "save-billing", {
     bill_to_person_id: clients[0].person_id,
     detach_account: true,
   });
+}
+
+function choosePayerScope(name, action, payload) {
+  const choices = document.querySelector(".payer-choices");
+  if (!choices || choices.hidden || choices.getAttribute("aria-busy") === "true") return;
+  const clients = confirmedSessionClients().map(p => ({ person_id: p.person_id }));
+  if (payload.detach_account && !choices.querySelector("[data-saved-payer]")) {
+    return switchVisitPayer(action, payload);
+  }
+  const origin = document.activeElement;
+  const panel = document.createElement("div");
+  panel.className = "inline-actions payer-scope";
+  panel.setAttribute("role", "group");
+  panel.setAttribute("aria-label", "Bill to " + name);
+  panel.innerHTML = `<strong>${fmt(name)}</strong>
+    <button type="button" data-scope="once">This session only</button>
+    <button type="button" data-scope="future">This and future sessions</button>
+    <button type="button" class="secondary" data-scope="cancel">Cancel</button>`;
+  const otherControls = [$("saveSessionBtn"), $("approveBtn"), $("saveBillingBtn"), $("billToClientSelect")]
+    .filter(el => el && !el.disabled);
+  choices.hidden = true;
+  otherControls.forEach(el => el.disabled = true);
+  choices.after(panel);
+  panel.onclick = event => {
+    const scope = event.target.dataset.scope;
+    if (!scope) return;
+    panel.remove();
+    choices.hidden = false;
+    otherControls.forEach(el => el.disabled = false);
+    if (scope === "cancel") return origin?.focus();
+    return switchVisitPayer(action, {...payload, participants: clients, use_for_future_sessions: scope === "future"});
+  };
+  panel.querySelector("button").focus();
 }
 
 async function switchVisitPayer(action, payload) {
@@ -1486,8 +1575,9 @@ async function switchVisitPayer(action, payload) {
     state.billingParty = updated.billing_party || updated.effective_billing_party;
     renderInspector(updated);
     restoreSessionDraftValues(sessionDraft);
-    if (payload.detach_account) markSaved("billing", "Self pay saved");
-    else markSaved("billing", "Saved for this visit");
+    if (payload.use_for_future_sessions) markSaved("billing", "Saved for this and future sessions");
+    else if (payload.detach_account) markSaved("billing", "Self pay saved");
+    else markSaved("billing", "Saved for this session");
     await loadList();
   } catch (err) {
     if (state.selected === candidateId) showReviewActionError(sanitizeUiErrorMessage(err.message, "Reopen the visit and check Bill To."));
@@ -1506,6 +1596,7 @@ async function saveSessionSection() {
     const updated = await api(`/api/review/candidates/${state.selected}/save-session`, { method: "POST", body: JSON.stringify(collectPayload()) });
     state.detail = updated;
     state.editSteps.session = false;
+    state.visitCode = null;
     state.pendingSessionDraft = sessionDraft.payment_status === "paid_at_session"
       ? { candidateId: state.selected, values: sessionDraft }
       : null;
@@ -1974,7 +2065,10 @@ function collectPayload() {
 
   return {
     ...collectRelationshipPayload(),
-    ...($("visitServiceCode") ? {visit_service_code:$("visitServiceCode").value,code_default:state.detail.default_service_code,code_client_id:state.detail.participants[0].person_id} : {}),
+    ...($("visitServiceCode") && !$("visitServiceCode").disabled ? {
+      visit_service_code: $("visitServiceCode").value, code_default: $("visitServiceCode").dataset.default,
+      code_minutes: approvedMinutes, code_client_id: state.detail.participants[0].person_id,
+    } : {}),
     approved_duration_minutes: approvedMinutes,
     billing_session_type: billingType,
     appointment_status: appointmentStatus,
@@ -3583,7 +3677,7 @@ function confirmCredit(cents) {
 async function refreshCredits() {
   const {items} = await api("/api/credits");
   $("payerCredits").hidden = !items.length;
-  $("creditSummary").textContent = `Available credit · ${summaryMoney(items.reduce((total, row) => total + row.available_cents, 0))} across all months`;
+  $("creditSummary").textContent = "View available client credits";
   $("creditList").innerHTML = items.map(row => `<div class="credit-item"><strong>${fmt(row.billing_name)}</strong><span>${fmt(row.received_at)} · ${summaryMoney(row.available_cents)}</span><button data-credit="${escapeAttr(row.payment_id)}">View payment</button></div>`).join("");
   $("creditList").querySelectorAll("button").forEach(btn => btn.onclick = () => openPaymentDetail(btn.dataset.credit));
 }
@@ -3680,6 +3774,9 @@ function setupPaymentsTabs() {
     periodFilter.value = state.payments.billingMonth || "";
     periodFilter.onchange = () => {
       rememberBillingMonth(periodFilter.value);
+      for (const value of $("paymentsSummaryCards").querySelectorAll(".summary-card-value")) {
+        value.textContent = "…";
+      }
       closePaymentWorkspace();
       state.unpaid.selectedInvoiceId = null;
       if (state.payments.activeTab === "outstanding") loadOutstandingInvoices(null);
@@ -4832,7 +4929,7 @@ async function startInvoiceBuilder() {
       <label class="field">Delivery<select id="draftDelivery">${optionSet(["unresolved","email","mail","both"], "unresolved")}</select></label>
     </div>
     <div><div class="section-title-row"><h3>Eligible sessions</h3><button id="refreshEligible" class="mini">Refresh</button></div><div class="eligible-list" id="eligibleSessions"><div class="empty-state">Select a bill-to party and period.</div></div></div>
-    <div class="actions"><button id="saveInvoiceDraft" class="save">Save Draft</button></div>
+    <div class="actions"><button id="saveInvoiceDraft" class="save">Create Draft</button></div>
   </div>`;
   $("closeInvoicePanel").onclick = closeInvoiceWorkspace;
   activateResponsiveSheet("invoiceWorkspace", closeInvoiceWorkspace);
@@ -4880,7 +4977,16 @@ async function openInvoice(invoiceId) {
   renderInvoicePreview(data);
 }
 
+let pendingDraftSave = null;
+
 function closeInvoiceWorkspace() {
+  if (pendingDraftSave) {
+    const workspace = $("draftSaveState");
+    pendingDraftSave.then(saved => {
+      if (saved && workspace && workspace === $("draftSaveState")) closeInvoiceWorkspace();
+    });
+    return;
+  }
   closeResponsiveSheet("invoiceWorkspace");
   state.invoice = null;
   revokeFinalizationPreviewPdfUrl();
@@ -4916,13 +5022,14 @@ async function renderInvoiceEditor(data) {
   }
   ).join("");
   const filingControl = `<label class="field wide">File invoice under<select id="filingOwnerSelect"><option value="">Select filing owner</option>${filingOptions}</select><span class="help">${escapeHtml(filing.message || (filing.selected ? `Resolved from ${String(filing.source || "").replaceAll("_", " ")}.` : "Choose the connected folder owner for the finalized PDF."))}</span></label>`;
+  const showDraftDuration = !data.lines.length || data.lines.some(line => !line.code_only);
   const correctionParent = i.correction_parent_invoice;
   const correctionNotice = correctionParent
     ? `<div class="invoice-correction-note" role="status"><strong>Correction Draft</strong><div>This draft replaces invoice ${escapeHtml(correctionParent.invoice_number || "the finalized invoice")} if you finalize it. The original invoice remains unchanged until then.</div>${i.correction_reason ? `<div class="help">Reason: ${escapeHtml(i.correction_reason)}</div>` : ""}</div>`
     : "";
   $("invoiceWorkspace").innerHTML = `<div class="invoice-builder">
     <button type="button" class="side-panel-close" id="closeInvoicePanel">Close</button>
-    <div class="section-title-row"><h3>${correctionParent ? "Correction Draft" : "Draft Invoice"}</h3><span class="status-pill">Draft</span></div>
+    <div class="section-title-row"><h3>${correctionParent ? "Correction Draft" : "Draft Invoice"}</h3><span id="draftSaveState" class="save-state" role="status"></span></div>
     ${correctionNotice}
     <div class="field-grid">
       <label class="field wide">Bill To<select id="editBillTo"><option value="">Select bill-to party</option>${billToOptions}</select><span class="help">Only Bill To choices already tied to this draft's linked sessions are shown.</span></label>
@@ -4935,12 +5042,12 @@ async function renderInvoiceEditor(data) {
       </div>
       ${filingControl}
     </div>
-    <div class="table-scroll-wrap" role="region" aria-label="Draft invoice sessions" tabindex="0"><table class="invoice-editor-lines"><thead><tr><th>Date</th><th>Participants</th><th>Session Type</th><th>Duration</th><th>Rate</th><th></th></tr></thead><tbody>${data.lines.map(line => `<tr data-line="${escapeAttr(line.invoice_line_item_id)}" data-candidate-id="${escapeAttr(line.candidate_id || "")}" data-description="${escapeAttr(line.description_snapshot)}"><td>${escapeHtml(line.service_date)}</td><td>${fmt(line.participants_snapshot)}</td><td class="service-cell">${escapeHtml(line.description_snapshot)}</td><td>${line.duration_minutes == null ? "-" : `${line.duration_minutes} min`}</td><td>${money(centString(line.line_amount_cents))}</td><td><div class="line-item-actions">${line.candidate_id ? `<button class="return-approved-session-btn edit-line secondary" data-cid="${escapeAttr(line.candidate_id)}" data-return-invoice-id="${escapeAttr(i.invoice_id)}" data-correction-invoice-id="${correctionParent ? escapeAttr(i.invoice_id) : ""}" type="button">Edit Session</button>` : ""}<button class="remove-line danger" type="button" title="Remove from this draft invoice">Remove</button></div></td></tr>`).join("")}</tbody></table></div><p class="table-scroll-hint">Scroll sideways to read every column.</p>
+    <div class="table-scroll-wrap" role="region" aria-label="Draft invoice sessions" tabindex="0"><table class="invoice-editor-lines"><thead><tr><th>Date</th><th>Participants</th><th>Service</th>${showDraftDuration ? "<th>Duration</th>" : ""}<th>Rate</th><th></th></tr></thead><tbody>${data.lines.map(line => `<tr data-line="${escapeAttr(line.invoice_line_item_id)}" data-candidate-id="${escapeAttr(line.candidate_id || "")}" data-description="${escapeAttr(line.description_snapshot)}"><td>${escapeHtml(line.service_date)}</td><td>${fmt(line.participants_snapshot)}</td><td class="service-cell">${escapeHtml(line.description_snapshot)}</td>${showDraftDuration ? `<td>${line.code_only ? "" : line.duration_minutes == null ? "-" : `${line.duration_minutes} min`}</td>` : ""}<td>${money(centString(line.line_amount_cents))}</td><td><div class="line-item-actions">${line.candidate_id ? `<button class="return-approved-session-btn edit-line secondary" data-cid="${escapeAttr(line.candidate_id)}" data-return-invoice-id="${escapeAttr(i.invoice_id)}" data-correction-invoice-id="${correctionParent ? escapeAttr(i.invoice_id) : ""}" type="button">Edit Session</button>` : ""}<button class="remove-line danger" type="button" title="Remove from this draft invoice">Remove</button></div></td></tr>`).join("")}</tbody></table></div><p class="table-scroll-hint">Scroll sideways to read every column.</p>
     <div class="invoice-total"><span>TOTAL</span><span>${money(centString(i.total_cents))}</span></div>
     <section class="invoice-html-preview-panel" aria-label="Draft invoice preview">
       ${renderCanonicalInvoicePreview(data.render_model)}
     </section>
-    <div class="actions"><button id="saveDraftChanges" class="save">Save Draft</button><button id="addDraftSessions">Add Sessions</button><a class="button-link" id="openDraftPdfPreview" href="/api/invoices/${encodeURIComponent(i.invoice_id)}/draft-pdf" target="_blank" rel="noopener">Open Exact PDF</a><a class="button-link" id="downloadDraftPdfPreview" href="/api/invoices/${encodeURIComponent(i.invoice_id)}/draft-pdf" download>Download PDF</a><button id="printPreviewBtn">Print Exact PDF</button><button id="reviewFinalizeBtn" class="approve">Review and Finalize</button><button id="deleteDraftInvoiceBtn" class="danger" type="button">Delete Draft</button></div>
+    <div class="actions"><button id="addDraftSessions">Add Sessions</button><button id="printPreviewBtn">Print Exact PDF</button><button id="reviewFinalizeBtn" class="approve">Review and Finalize</button></div>
   </div>`;
   $("closeInvoicePanel").onclick = closeInvoiceWorkspace;
   activateResponsiveSheet("invoiceWorkspace", closeInvoiceWorkspace);
@@ -4960,39 +5067,66 @@ async function renderInvoiceEditor(data) {
     await renderInvoiceEditor(updated); await loadInvoices();
   });
 
-  $("saveDraftChanges").onclick = async () => {
-    const lines = [...document.querySelectorAll("#invoiceWorkspace tr[data-line]")].map((row, index) => ({invoice_line_item_id:row.dataset.line, description_snapshot:row.dataset.description, sort_order:index}));
-    const selectedScope = document.querySelector('input[name="editDeliveryScope"]:checked')?.value || "invoice_only";
-    const updated = await api(`/api/invoices/${i.invoice_id}`, {method:"POST", body:JSON.stringify({bill_to_party_id:$("editBillTo").value, delivery_method:$("editDelivery").value, delivery_method_scope:selectedScope, lines})});
-    await renderInvoiceEditor(updated); await loadInvoices();
+  // Every editable field is a select or a radio button. Commit its change
+  // immediately, before another action can read an older draft revision.
+  const saveStatus = $("draftSaveState");
+  const editor = saveStatus.closest(".invoice-builder");
+  const autosave = async (field) => {
+    const controls = [...editor.querySelectorAll("button:not(#closeInvoicePanel), select, input")].filter(c => !c.disabled);
+    controls.forEach(c => c.disabled = true);
+    saveStatus.setAttribute("role", "status");
+    saveStatus.textContent = "Saving…";
+    const scope = editor.querySelector('input[name="editDeliveryScope"]:checked')?.value || "invoice_only";
+    const body = {expected_revision:data.invoice.revision};
+    let url = `/api/invoices/${i.invoice_id}`;
+    if (field.id === "filingOwnerSelect") {
+      const [kind, owner] = field.value.split(":");
+      url += "/filing-owner";
+      body.filing_owner_kind = kind || null;
+      body.filing_owner_record_id = owner || null;
+    } else if (field.id === "editBillTo") {
+      body.bill_to_party_id = field.value;
+    } else {
+      body.delivery_method = editor.querySelector("#editDelivery").value;
+      body.delivery_method_scope = scope;
+    }
+    try {
+      const updated = await api(url, {method:"POST", body:JSON.stringify(body)});
+      if (!editor.isConnected) return true;
+      data = updated;
+      state.invoice = updated;
+      editor.querySelector(".invoice-html-preview-panel").innerHTML = renderCanonicalInvoicePreview(updated.render_model);
+      editor.querySelector("#editDelivery").value = updated.invoice.delivery_method;
+      saveStatus.textContent = "Saved";
+      loadInvoices().catch(() => { saveStatus.textContent = "Saved. Reopen the invoice list to refresh it."; });
+      return true;
+    } catch (err) {
+      if (editor.isConnected) {
+        // Restore the last confirmed values. Never print an unconfirmed change.
+        editor.querySelector("#editBillTo").value = data.invoice.bill_to_party_id;
+        editor.querySelector("#editDelivery").value = data.invoice.delivery_method;
+        editor.querySelector('input[name="editDeliveryScope"][value="invoice_only"]').checked = true;
+        const owner = data.filing_owner?.selected;
+        if (editor.querySelector("#filingOwnerSelect")) {
+          editor.querySelector("#filingOwnerSelect").value = owner ? `${owner.owner_kind}:${owner.owner_id}` : selectedFilingValue;
+        }
+        saveStatus.textContent = "Change not saved. " + sanitizeUiErrorMessage(err.message, "Reopen this draft and try again.");
+        saveStatus.setAttribute("role", "alert");
+      }
+      return false;
+    } finally {
+      controls.forEach(c => c.disabled = false);
+    }
   };
-
+  editor.querySelectorAll('#editBillTo, #editDelivery, #filingOwnerSelect, input[name="editDeliveryScope"]').forEach(field => {
+    field.onchange = () => {
+      if (field.name === "editDeliveryScope" && field.value === "invoice_only") return;
+      const pending = autosave(field);
+      pendingDraftSave = pending;
+      pending.finally(() => { if (pendingDraftSave === pending) pendingDraftSave = null; });
+    };
+  });
   $("addDraftSessions").onclick = () => showAddSessionsToDraft(data);
-  $("deleteDraftInvoiceBtn").onclick = async () => {
-    const lineCount = data.lines ? data.lines.length : 0;
-    const message = lineCount
-      ? `Delete this draft invoice and remove its ${lineCount} draft line${lineCount === 1 ? "" : "s"}? Sessions will remain in Review/Approved status and can be invoiced again if eligible.`
-      : "Delete this empty draft invoice?";
-    if (!confirm(message)) return;
-    await api(`/api/invoices/${i.invoice_id}/delete-draft`, {method:"POST", body:"{}"});
-    closeInvoiceWorkspace();
-    await loadInvoices();
-    showReviewSuccess("Draft invoice deleted.");
-  };
-  if ($("filingOwnerSelect")) $("filingOwnerSelect").onchange = async () => {
-    const value = $("filingOwnerSelect").value;
-    const [kind, ...idParts] = value.split(":");
-    const recordId = idParts.join(":");
-    const updated = await api(`/api/invoices/${i.invoice_id}/filing-owner`, {
-      method:"POST",
-      body:JSON.stringify({
-        filing_owner_kind: kind || null,
-        filing_owner_record_id: recordId || null,
-      })
-    });
-    await renderInvoiceEditor(updated); await loadInvoices();
-  };
-
   $("reviewFinalizeBtn").onclick = async () => {
     const preview = await api(`/api/invoices/${i.invoice_id}/preview-finalize`, {method:"POST", body:JSON.stringify({})});
     renderFinalizationPreview(preview, {included: false, diagnosisCode: ""});
@@ -5416,6 +5550,7 @@ function invoicePreviewLongDate(value) {
 function renderCanonicalInvoicePreview(renderModel, options = {}) {
   const model = renderModel || {};
   const lines = model.lines || [];
+  const showDuration = !lines.length || lines.some(line => !line.code_only);
   const summary = model.account_summary || null;
   const insuranceCoding = options.insuranceCoding !== undefined ? options.insuranceCoding : model.insurance_coding;
   const cancellationPolicy = options.cancellationPolicy !== undefined ? options.cancellationPolicy : model.cancellation_policy;
@@ -5472,9 +5607,9 @@ function renderCanonicalInvoicePreview(renderModel, options = {}) {
           <div class="invoice-preview-title"><h3>INVOICE</h3><div>${fmt(model.invoice_date_display)}</div><div>${fmt(model.invoice_number_display)}</div></div>
         </div>
       </header>
-      <div class="table-scroll-wrap" role="region" aria-label="Invoice service lines" tabindex="0"><table class="invoice-preview-table"><thead><tr><th>Date</th><th>Participants</th><th>Service</th><th>Duration</th><th>Amount</th></tr></thead><tbody>
-        ${lines.map(line => `<tr><td>${fmt(line.service_date_display)}</td><td>${fmt(line.participants_display)}</td><td class="service-cell${printWrapClass(line.description_display)}">${fmt(line.description_display)}</td><td>${fmt(line.duration_display)}</td><td>${fmt(line.amount_display)}</td></tr>`).join("")}
-        ${summaryRows}
+      <div class="table-scroll-wrap" role="region" aria-label="Invoice service lines" tabindex="0"><table class="invoice-preview-table"><thead><tr><th>Date</th><th>Participants</th><th>Service</th>${showDuration ? "<th>Duration</th>" : ""}<th>Amount</th></tr></thead><tbody>
+        ${lines.map(line => `<tr><td>${fmt(line.service_date_display)}</td><td>${fmt(line.participants_display)}</td><td class="service-cell${printWrapClass(line.description_display)}">${fmt(line.description_display)}</td>${showDuration ? `<td>${line.code_only ? "" : fmt(line.duration_display)}</td>` : ""}<td>${fmt(line.amount_display)}</td></tr>`).join("")}
+        ${showDuration ? summaryRows : summaryRows.replaceAll('colspan="4"', 'colspan="3"')}
       </tbody></table></div><p class="table-scroll-hint">Scroll sideways to read every column.</p>
       ${priorHtml}
       <footer class="invoice-preview-payment" ${model.suppress_payment_instructions ? "hidden" : ""}>
@@ -7454,6 +7589,35 @@ function personRateOverrideLine(rule) {
   return `${money(centString(rule.amount_cents))} • ${userFacingSessionLabel(rule.billing_session_type, rule.appointment_status, rule.custom_service_description || "")} • ${appointmentStatusRuleLabel(rule.appointment_status)} • ${fmt(duration)} min • ${timeLabel(rule.time_category)} • ${fmt(rule.effective_from)}`;
 }
 
+function clientCodeEditor(person) {
+  const codes = JSON.parse(person.invoice_service_codes || "{}");
+  const lengths = [...new Set(["30", "60", "90", ...Object.keys(codes)])].sort((a,b) => a-b);
+  return `<details id="recordServiceCodes" class="wide code-settings">
+    <summary>Invoice service codes (optional)</summary>
+    <p class="help">A matching code replaces the session type and duration on invoices and receipts. Leave a length blank for standard billing.</p>
+    ${person.invoice_service_code ? `<label class="field">Existing code for all lengths<input id="recordServiceCode" maxlength="30" value="${escapeAttr(person.invoice_service_code)}"><small>Adding codes by length replaces this setting.</small></label>` : ""}
+    <div class="code-lengths" id="codeLengths">${lengths.map(m => `<label class="field">${Number(m)} minutes<input data-minutes="${Number(m)}" maxlength="30" value="${escapeAttr(codes[m] || "")}" placeholder="Service code"></label>`).join("")}</div>
+    <button type="button" class="mini" id="addCodeLength">Add another length</button>
+  </details>`;
+}
+
+function clientCodePayload() {
+  if (!$("recordServiceCodes")) return {};
+  const codes = {};
+  for (const input of $("codeLengths").querySelectorAll("[data-minutes]")) {
+    const minutes = input.dataset.minutes || input.parentElement.querySelector("input[type=number]").value;
+    const code = input.value.trim();
+    if (!code) continue;
+    if (!/^[1-9][0-9]{0,3}$/.test(minutes) || Number(minutes) > 1440 || codes[minutes]) {
+      $("recordServiceCodes").open = true;
+      input.focus();
+      throw new Error("Enter a different session length for each service code.");
+    }
+    codes[minutes] = code;
+  }
+  return {invoice_service_codes:codes, invoice_service_code:$("recordServiceCode")?.value.trim() || ""};
+}
+
 async function openPersonRecord(personId, options = {}) {
   const showAllSessions = !!options.showAllSessions;
   state.currentPersonId = personId;
@@ -7619,7 +7783,7 @@ async function openPersonRecord(personId, options = {}) {
           <label class="field">Last Name<input id="recordLastName" value="${escapeAttr(data.person.last_name || "")}"></label>
           <label class="field">Preferred Name<input id="recordPreferredName" value="${escapeAttr(data.person.preferred_name || "")}"></label>
           <label class="field">Display Name<input id="recordDisplayName" value="${escapeAttr(data.person.display_name || "")}"></label>
-          ${featureOn("service_codes") ? `<label class="field wide">Invoice service code (optional)<input id="recordServiceCode" maxlength="30" placeholder="Psychotherapy Session" value="${escapeAttr(data.person.invoice_service_code || "")}"><small>Replaces “Psychotherapy Session” on future individual visits. Service codes only. Leave blank for standard wording.</small></label>` : ""}
+          ${featureOn("service_codes") ? clientCodeEditor(data.person) : ""}
           <label class="checkbox-field wide"><input id="recordUseDrOnInvoices" type="checkbox" ${data.person.use_dr_on_invoices ? "checked" : ""}><span>Use “Dr.” before this client’s name on invoices</span></label>
           <label class="field">Email<input id="recordPersonEmail" value="${escapeAttr(data.person.billing_email || "")}"></label>
           <label class="field">Phone<input id="recordPersonPhone" value="${escapeAttr(data.person.billing_phone || "")}"></label>
@@ -7800,6 +7964,10 @@ async function openPersonRecord(personId, options = {}) {
       };
     });
   };
+  if ($("addCodeLength")) $("addCodeLength").onclick = () => {
+    $("codeLengths").insertAdjacentHTML("beforeend", `<div class="field"><input type="number" min="1" max="1440" aria-label="Session length in minutes" placeholder="Minutes"><input data-minutes="" maxlength="30" aria-label="Additional service code" placeholder="Service code"></div>`);
+    $("codeLengths").lastElementChild.firstElementChild.focus();
+  };
   $("savePersonRecord").onclick = async () => {
     const message = $("personRecordMessage");
     try {
@@ -7809,7 +7977,7 @@ async function openPersonRecord(personId, options = {}) {
         preferred_name: $("recordPreferredName").value,
         display_name: $("recordDisplayName").value,
         use_dr_on_invoices: $("recordUseDrOnInvoices").checked,
-        ...($("recordServiceCode") ? {invoice_service_code:$("recordServiceCode").value.trim()} : {}),
+        ...clientCodePayload(),
         billing_email: $("recordPersonEmail").value,
         billing_phone: $("recordPersonPhone").value,
         administrative_notes: $("recordPersonNotes").value,
@@ -8412,11 +8580,11 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
   let payerPerson = null;
   let payerOrg = null;
   let coveredClients = [];
-  let useFuture = true;
   let saving = false;
   let setupResult = null;
 
   const fromReview = validReturnContext(returnContext);
+  let useFuture = !fromReview;
   const ctxParticipants = (returnContext && Array.isArray(returnContext.participants)) ? returnContext.participants : [];
   const clientRecord = returnContext?.coveredClient;
   const fixedClients = fromReview && ctxParticipants.length && ctxParticipants.every(p => p.person_id)
@@ -9129,9 +9297,9 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
         <div class="wizard-review-value">${coveredNames || "None"}</div>
       </div>
       <div class="wizard-review-section">
-        ${fromClient ? `<p class="help">This payer will be available under Bill to for future visits. You can switch payers for each visit.</p>` : `<label class="wizard-checkbox-label">
+        ${fromClient && !fromReview ? `<p class="help">This payer will be available under Bill to for future visits. You can switch payers for each visit.</p>` : `<label class="wizard-checkbox-label">
           <input type="checkbox" id="wizardFutureSessions" ${useFuture ? "checked" : ""}>
-          Use this billing relationship for future sessions involving these clients
+          ${fromReview ? "Use this payer for this and future sessions" : "Use this billing relationship for future sessions involving these clients"}
         </label>`}
       </div>
     `;
@@ -9240,6 +9408,7 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
   async function attachToSession(accountId, billingPartyId, saveBtn) {
     const attachPayload = {
       use_saved_relationship: true,
+      use_for_future_sessions: useFuture,
       participants: ctxParticipants.map(p => ({person_id: p.person_id})),
       account_id: accountId,
       billing_party_id: billingPartyId,
@@ -9260,7 +9429,8 @@ function openCreateRelationshipModal(returnContext, originatingBtn) {
       const banner = document.createElement("div");
       banner.className = "relationship-summary success";
       banner.id = "wizardAttachSuccess";
-      banner.innerHTML = "<strong>Billing relationship saved for this session.</strong>";
+      banner.innerHTML = useFuture ? "<strong>Bill To saved for this and future sessions.</strong>"
+        : "<strong>Billing relationship saved for this session.</strong>";
       const overlayContent = document.getElementById("reviewOverlayContent");
       if (overlayContent) overlayContent.prepend(banner);
       setTimeout(() => { if (banner) banner.remove(); }, 5000);

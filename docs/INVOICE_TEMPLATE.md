@@ -76,6 +76,17 @@ Below the table, if there are prior unpaid invoices, a detailed right-aligned su
 
 This layout is identical in both the HTML print preview and the ReportLab PDF rendering.
 
+## Service codes by duration
+
+For completed individual visits with a client service code, invoices and
+receipts print that code in place of the description and duration. If the
+length has no code or the visit code was cleared, both documents use the
+usual session type and duration. A document
+with only coded visits omits the Duration column. On a mixed bill, only
+ordinary visits display their minutes. Internal session details, rates and
+line snapshots retain the actual duration. Existing finalized documents
+keep their original presentation. Diagnosis coding remains separate.
+
 ## Optional Insurance Coding Block
 
 When insurance coding is enabled at finalization, a compact four-line block appears at the bottom-left of the invoice content area, below the payment block. The first coding line begins approximately four body-text lines below the final payment-information line, using a layout-driven spacer of `4 × body leading`. The block is left-aligned to the normal invoice content margin:

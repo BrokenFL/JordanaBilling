@@ -874,6 +874,7 @@ def update_invoice_filing_owner(
     *,
     owner_kind: str | None = None,
     owner_id: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     _draft(conn, invoice_id)
     resolution = resolve_invoice_filing_owner(conn, invoice_id)
@@ -895,6 +896,9 @@ def update_invoice_filing_owner(
     chosen_person_id = chosen.get("person_id") if chosen_kind == "person" else None
     conn.execute("BEGIN IMMEDIATE")
     try:
+        locked = _draft(conn, invoice_id)
+        if expected_revision is not None and locked["revision"] != expected_revision:
+            raise ValueError("This draft changed. Reopen the invoice before making edits.")
         conn.execute(
             """
             UPDATE invoices
@@ -1607,7 +1611,7 @@ def start_invoice_correction(conn: sqlite3.Connection, invoice_id: str, reason: 
             "service_catalog_id", "service_name_snapshot", "billing_session_type_snapshot",
             "time_category_snapshot", "appointment_status_snapshot", "billing_treatment_snapshot",
             "scheduled_rate_cents_snapshot", "duration_minutes", "description_snapshot",
-            "custom_service_description_snapshot", "custom_service_code_snapshot", "quantity",
+            "custom_service_description_snapshot", "custom_service_code_snapshot", "code_only", "quantity",
             "unit_amount_cents", "line_amount_cents",
         )
         placeholders = ", ".join("?" for _ in line_fields)
@@ -1752,9 +1756,9 @@ def _insert_line_item(conn: sqlite3.Connection, invoice_id: str, session: sqlite
           participants_snapshot, service_catalog_id, service_name_snapshot, billing_session_type_snapshot,
           time_category_snapshot, appointment_status_snapshot, billing_treatment_snapshot,
           scheduled_rate_cents_snapshot, duration_minutes, description_snapshot,
-          custom_service_description_snapshot, custom_service_code_snapshot, quantity,
+          custom_service_description_snapshot, custom_service_code_snapshot, code_only, quantity,
           unit_amount_cents, line_amount_cents, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
         (
             line_item_id, invoice_id, session_id, order,
             values["service_date"], values["participants_snapshot"],
@@ -1763,7 +1767,7 @@ def _insert_line_item(conn: sqlite3.Connection, invoice_id: str, session: sqlite
             values["appointment_status_snapshot"], values["billing_treatment_snapshot"],
             values["scheduled_rate_cents_snapshot"], values["duration_minutes"],
             values["description_snapshot"], values["custom_service_description_snapshot"],
-            values["custom_service_code_snapshot"], values["unit_amount_cents"],
+            values["custom_service_code_snapshot"], values["code_only"], values["unit_amount_cents"],
             values["line_amount_cents"], now, now,
         ),
     )
@@ -1827,6 +1831,7 @@ def _line_item_snapshot_values(conn: sqlite3.Connection, session: sqlite3.Row | 
         "description_snapshot": description,
         "custom_service_description_snapshot": custom_desc,
         "custom_service_code_snapshot": custom_code,
+        "code_only": int(bool(code)),
         "unit_amount_cents": amount,
         "line_amount_cents": amount,
     }
@@ -2003,6 +2008,9 @@ def update_invoice_draft(conn: sqlite3.Connection, invoice_id: str, data: dict[s
     _draft(conn, invoice_id)
     conn.execute("BEGIN IMMEDIATE")
     try:
+        locked = _draft(conn, invoice_id)
+        if "expected_revision" in data and data["expected_revision"] != locked["revision"]:
+            raise ValueError("This draft changed. Reopen the invoice before making edits.")
         method = data.get("delivery_method")
         if method is not None and method not in DELIVERY_METHODS: raise ValueError("Invalid delivery method.")
         delivery_scope = str(data.get("delivery_method_scope") or "invoice_only").strip()

@@ -2,6 +2,26 @@
 
 This document supersedes older uploaded handoffs and stale repository notes. Newer repository code, schema, migrations, tests, and explicit decisions remain authoritative.
 
+## Test.49 — Review, billing and service codes
+
+Review still opens first. The queue uses compact status dots. Bill To shows
+one choice per eligible payer, with an explicit choice if the saved setups
+are ambiguous. A payer choice can apply to this session alone or become
+the default for later visits with the same clients. Save Session is back
+inside Session Details. Approval remains a separate decision.
+
+Payments shows Billed, Received and Outstanding for finalized invoices in
+the selected service month. Received includes applied credit and later
+payments for those invoices. Earnings shows Earned, Still Owed and Total
+Sessions by service date. Unpaid approved visits count toward Still Owed,
+with separate amounts for those in drafts and those awaiting staging.
+Only completed billable visits count as sessions.
+
+Client profiles can store invoice service codes by duration. See
+[the review workflow](REVIEW_WORKFLOW.md) and [the invoice template](INVOICE_TEMPLATE.md).
+Existing drafts save field changes automatically. Print Draft Packet remains
+on the invoice list. Migrations 029 and 030 are additive.
+
 ## Test.48 — Earnings and billing workflow
 
 Review remains the opening screen. The [update guide](TEST_RELEASE_NOTES.md)

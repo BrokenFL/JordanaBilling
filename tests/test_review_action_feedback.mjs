@@ -13,6 +13,7 @@ function buttonHarness(button, extras = {}) {
       $: id => nodes.get(id) || extras[id] || null,
       document: {body: {contains: node => node === button}},
       sanitizeUiErrorMessage: message => String(message || 'Unexpected error'),
+      warnSimilarClient: async () => true,
       ...extras,
     },
   };
@@ -43,12 +44,42 @@ test('client-directory create stays busy during a slow request and ignores dupli
   assert.equal(button.disabled, true);
   assert.equal(button.textContent, 'Creating client…');
   const second = handler();
+  await new Promise(setImmediate); // Let the duplicate-client check finish in the VM.
   assert.equal(calls, 1);
   resolveRequest({person_id: 'person-1'});
   await Promise.all([first, second]);
   assert.equal(button.disabled, false);
   assert.equal(button.textContent, 'Create Client');
   assert.equal(harness.context.location.hash, 'people/person-1');
+});
+
+test('Bill To waits for an explicit scope and Cancel leaves the session alone', () => {
+  let panel;
+  const calls = [];
+  const approve = {disabled: false};
+  const choices = {hidden: false, getAttribute: () => null, after: el => { panel = el; }};
+  const context = {
+    $: id => id === 'approveBtn' ? approve : null,
+    document: {
+      querySelector: () => choices,
+      createElement: () => ({setAttribute() {}, remove() {}, querySelector: () => ({focus() {}})}),
+    },
+    confirmedSessionClients: () => [{person_id: 'avery'}],
+    fmt: x => x, switchVisitPayer: (action, payload) => calls.push([action, payload]),
+  };
+  vm.runInNewContext(extract('function choosePayerScope(', 'async function switchVisitPayer('), context);
+  for (const scope of ['cancel', 'once', 'future']) {
+    const before = calls.length;
+    context.choosePayerScope('Riley Demo', 'save-relationship', {account_id: 'example'});
+    assert.equal(calls.length, before);
+    assert.equal(approve.disabled, true);
+    panel.onclick({target: {dataset: {scope}}});
+    assert.equal(approve.disabled, false);
+    assert.equal(choices.hidden, false);
+    assert.equal(calls.length, before + Number(scope !== 'cancel'));
+  }
+  assert.deepEqual(calls.map(([, payload]) => payload.use_for_future_sessions), [false, true]);
+  assert.ok(calls.every(([, payload]) => payload.participants[0].person_id === 'avery'));
 });
 
 test('client-directory create reports an error and can be retried', async () => {

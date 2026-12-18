@@ -90,6 +90,7 @@ def _receipt_line_model(allocation: dict[str, Any]) -> dict[str, Any]:
         "service_date_display": allocation.get("service_date_display") or "",
         "participants_display": allocation.get("participants_display") or "",
         "description_display": allocation.get("description_display") or allocation.get("reference_display") or "",
+        "code_only": bool(allocation.get("code_only")),
         "duration_display": allocation.get("duration_display") or "",
         "amount_display": format_money(allocation.get("amount_cents")),
     }

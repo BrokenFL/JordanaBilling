@@ -84,7 +84,7 @@ through the existing Review endpoints.
 
 Supply `participants` with the confirmed people. The standard edit supports `primary_person_id`, `account_id`, `billing_party_id` and `default_billing_party_id`.
 
-When `use_saved_relationship` is true, supply the current participant IDs, `account_id` and `billing_party_id`. An approved or excluded visit, changed participants, inactive payer, mismatched payer or incomplete coverage prevents attachment. Only the selected visit's billing link and derived suggestions change. The response is HTTP 200 with updated candidate detail.
+When `use_saved_relationship` is true, supply the current participant IDs, `account_id` and `billing_party_id`. An approved or excluded visit, changed participants, inactive payer, mismatched payer or incomplete coverage prevents attachment. The selection affects the current visit only unless `use_for_future_sessions` is explicitly true. That choice also records a dated preference in `review_payer_defaults` for the same participant UUIDs. Eligibility is rechecked when prefilling later visits. The response is HTTP 200 with updated candidate detail.
 
 - **Tables** include `sessions`, `people`, `session_participants`, `calendar_aliases` and `audit_log`.
 - **Repeat saves** keep the same payer and participants. Each save records an audit event.
@@ -95,7 +95,7 @@ When `use_saved_relationship` is true, supply the current participant IDs, `acco
 - **Handler**: inline in `do_POST`
 - **Service**: `save_billing_section(conn, candidate_id, data)`
 
-The payload supports `billing_party_id`, `bill_to_person_id`, `billing_party` and optional `detach_account`. The Self pay action sends the confirmed person's ID and sets `detach_account` to true. This clears the account link for the visit only and leaves saved relationships intact. The response is HTTP 200 with updated candidate detail.
+The payload supports `billing_party_id`, `bill_to_person_id`, `billing_party` and optional `detach_account`. Self pay sends the confirmed person's ID and sets `detach_account` to true. The saved relationships remain available. A direct participant payer may be remembered with `use_for_future_sessions: true` and the exact confirmed `participants` list. Otherwise only this session changes. The response is HTTP 200 with updated candidate detail.
 
 - **Tables** include `sessions`, `billing_parties` and `audit_log`.
 - **Repeat saves** of the same payer preserve the choice.
@@ -1382,10 +1382,11 @@ See `SOFTWARE_UPDATES.md` for promotion and installed-Mac verification.
 
 ## Local workflow changes after Test.47
 
-- `POST /api/people/{id}` can set or clear an optional `invoice_service_code`. Omitting the field preserves the stored preference. The value is plain billing text limited to 30 characters. Insurance diagnosis fields stay in their separate invoice-specific workflow.
-- `POST /api/review/candidates/{id}/save-session` and `/approve` accept an optional `visit_service_code`, including an explicit blank to print standard wording. The editor sends the client ID and displayed default for validation. A saved override is scoped to that client and visit. Approval snapshots the wording for eligible completed individual visits. The rate, attendance and billing treatment are independent.
+- `POST /api/people/{id}` accepts `invoice_service_codes`, an object keyed by positive minute lengths up to 1440. An empty object clears the map. Omitted maps stay in place. The legacy `invoice_service_code` applies only when there is no duration map. Codes are billing text up to 30 characters. Diagnosis fields remain separate.
+- `POST /api/review/candidates/{id}/save-session` and `/approve` support `visit_service_code`, `code_minutes`, `code_client_id` and `code_default`. Review validates the current client, exact minutes and default. Codes are optional. An unmapped length or a blank visit override uses standard billing. An omitted override respects the saved visit choice or applicable client default. Approval stores the code for eligible completed individual visits.
+- Draft updates and filing-owner changes accept an optional `expected_revision`. Browser autosave sends the last confirmed revision. Stale edits fail with HTTP 400. The browser route for draft deletion returns HTTP 403.
 - `GET /api/people/{id}/merge-preview?duplicate={other}` returns the two records, blockers and a preview token. The first ID is the client to keep. The client editor includes the token in `POST /api/people/{id}/merge`. The service checks for conflicts and stale previews, requires a verified protected backup on the operational path, then rechecks inside the merge transaction. Older callers without a token still receive conflict checks. A confirmed merge marks the duplicate inactive. Historical invoices and receipts stay frozen. Credits stay with the original Bill To identity.
 - `POST /api/invoices/{id}/delivery-record` records a manually confirmed sent date and method for a finalized invoice. Valid methods are `email`, `mail`, `in_person`, `other` and `clear`. The date cannot be in the future. Clear appends an event so the earlier entry remains auditable. The route never sends a document or edits an invoice.
 - `GET /api/payments/{id}/receipt-copy` and `GET /api/invoices/{id}/invoice-copy` return PDFs from saved document details. They leave the stored PDF, numbering, balances, approval decisions and existing correction history intact. A copy cannot apply a newly edited service code to a previously issued document.
-- `GET /api/earnings?start=YYYY-MM-DD&end=YYYY-MM-DD` uses inclusive dates. Earned is gross approved charges by visit date including approved cancellation fees. Collected uses posted payments by receipt date. Open balances use finalized service lines less their active posted allocations. Reusing credit does not count as new money. Current credit is shown across all periods. Visits and average fee use completed visits only.
+- `GET /api/earnings?start=YYYY-MM-DD&end=YYYY-MM-DD` uses inclusive service dates. Still Owed includes unpaid approved sessions. The `draft_owed` and `unstaged_owed` amounts are components of that total. Counts exclude cancellations. The Payments summary uses `received_on_invoices_cents` for payments and credits applied to finalized invoices for that service month.
 - `GET /api/people/{id}/statement` groups ledger activity by Bill To. A shared payer's statement can cover several clients. It is an internal view. Net tracks the running difference between charges and money received, including advance payments.

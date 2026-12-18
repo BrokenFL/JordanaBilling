@@ -6,6 +6,13 @@ A session must be approved, have participants and bill-to, preserve a nonnegativ
 
 ## Draft
 
+Changes to delivery, filing and Bill To save on selection. The draft editor
+checks the revision and waits for a successful save before proceeding with
+other actions. Add Sessions, Print Exact PDF and Review and Finalize are the
+three footer actions. Draft deletion is disabled in the browser. Use Print
+Draft Packet on the invoice list to print several drafts together.
+
+
 Drafts can add/remove eligible sessions, choose Bill To, choose File invoice
 under, and override delivery. The customer-facing invoice date is assigned
 only when the invoice is finalized; draft previews show `Assigned when

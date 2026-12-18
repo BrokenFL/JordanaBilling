@@ -93,10 +93,8 @@ async function showEarnings() {
   };
   const metrics = [
     ["earned", "Earned"],
-    ["collected", "Collected"],
-    ["owed", "Still owed"],
-    ["count", "Visits"],
-    ["average", "Average fee"],
+    ["owed", "Still Owed"],
+    ["count", "Total Sessions"],
   ];
   const amount = (k, v) => (k === "count" ? String(v) : dollars(v));
   const delta = (k, a, b) => {
@@ -137,25 +135,22 @@ async function showEarnings() {
       const span = (r) => label(r.start) + " – " + label(r.end);
       const header = custom ? "Selected period" : period.selectedOptions[0].text;
       const second = b ? compare.selectedOptions[0].text : "";
-      const sections = { earned: 0, collected: 1, owed: 2, count: 0, average: 0 };
+      const sections = { earned: 0, owed: 1, count: 2 };
       const renderLine = ([key, name]) =>
         `<tr><th scope="row"><button class="income-link" data-metric="${sections[key]}" title="View supporting records">${name}</button></th><td>${amount(key, a[key])}</td>${b ? `<td>${amount(key, b[key])}</td><td>${a.has_data ? delta(key, a[key], b[key]) : "—"}</td>` : ""}</tr>`;
       output.innerHTML = `<p class="help">${span(a)}${b ? " compared with " + span(b) : ""}</p>
         ${prior && !b ? '<p class="income-alert">No records for the comparison period yet.</p>' : ""}
-        ${!a.has_data ? '<p class="income-alert">No approved charges or payments for this period yet.</p>' : ""}
+        ${!a.has_data ? '<p class="income-alert">No approved charges for this period yet.</p>' : ""}
         <div class="table-scroll-wrap"><table class="review-table income-table"><thead><tr><th>Summary</th><th>${header}</th>
         ${b ? `<th>${second}</th><th>Change</th>` : ""}</tr></thead><tbody>${metrics.map(renderLine).join("")}</tbody></table></div>
-        <p class="help">Earned uses approved charges by visit date. Collected uses payment dates. Still owed is the current open balance on finalized bills for those visits. Visits and average fee exclude cancellations.</p>
-        ${[a, b]
-          .filter(Boolean)
-          .map(
-            (
-              r,
-            ) => `${r.pending ? `<p class="income-alert">${b ? span(r) + " · " : ""}${r.pending} visit${r.pending === 1 ? " needs" : "s need"} review. Totals may change.</p>` : ""}
-          ${r.unbilled ? `<p class="income-alert">${b ? span(r) + " · " : ""}${dollars(r.unbilled)} awaiting an invoice. Excluded from Still owed.</p>` : ""}`,
-          )
-          .join("")}
-        ${a.credit ? `<p>Credit available now across all periods &nbsp; <strong>${dollars(a.credit)}</strong></p>` : ""}
+        ${[a, b].filter(Boolean).map(r => {
+          const label = b ? span(r) + " · " : "";
+          const parts = [];
+          if (r.draft_owed) parts.push(dollars(r.draft_owed) + " in draft invoices");
+          if (r.unstaged_owed) parts.push(dollars(r.unstaged_owed) + " awaiting an invoice");
+          return (parts.length ? `<p class="help">${label}Still Owed includes ${parts.join(" and ")}.</p>` : "") +
+            (r.pending ? `<p class="income-alert">${label}${r.pending} visit${r.pending === 1 ? " needs" : "s need"} review.</p>` : "");
+        }).join("")}
         <div class="income-tools"><button id="incomeDetailsBtn">View details</button><button id="incomeExport">Download summary</button></div>
         <div id="incomeDetailRows" hidden></div>
         ${earningsFollowUp(a)}`;
@@ -167,27 +162,16 @@ async function showEarnings() {
         target.innerHTML = [a, b]
           .filter(Boolean)
           .map((r) => {
-            const methods = {};
-            r.receipts.forEach((p) => (methods[p.method] = (methods[p.method] || 0) + p.cents));
-            return `<h3>${span(r)}</h3>${[
-              ["Approved charges", r.visits],
-              ["Payments received", r.receipts],
-              ["Open invoices", r.outstanding],
-              ["Awaiting an invoice", r.awaiting],
-            ]
-              .map(([title, rows], index) =>
-                only !== null && only !== index
+            const groups = only === 2
+              ? [["Total Sessions", r.visits.filter(v => v.outcome === "completed")]]
+              : only === 0 ? [["Approved charges", r.visits]]
+              : [...(only === null ? [["Approved charges", r.visits]] : []),
+                 ["Unpaid invoices", r.outstanding], ["Unpaid approved sessions awaiting invoicing", r.awaiting]];
+            return `<h3>${span(r)}</h3>${groups
+              .map(([title, rows]) =>
+                !rows.length
                   ? ""
-                  : !rows.length
-                    ? `<p>${title} · No records</p>`
-                    : `<h4>${title}</h4>
-          ${
-            title === "Payments received"
-              ? `<p>${Object.entries(methods)
-                  .map(([k, v]) => escapeHtml(paymentMethodLabel(k)) + " " + dollars(v))
-                  .join(" · ")}</p>`
-              : ""
-          }
+                  : `<h4>${title}</h4>
           <table class="review-table"><tbody>${rows.map((v) => `<tr><td>${escapeHtml(v.day || "")}</td><td>${fmt(v.name)}</td><td>${fmt(v.invoice_number || v.payer || paymentMethodLabel(v.method))}</td><td>${dollars(v.cents)}</td></tr>`).join("")}</tbody></table>`,
               )
               .join("")}`;
@@ -216,8 +200,8 @@ async function showEarnings() {
             ...(b ? [amount(k, b[k]), a.has_data ? delta(k, a[k], b[k]) : "—"] : []),
           ]),
           ["Visits needing review", a.pending, ...(b ? [b.pending] : [])],
-          ["Awaiting invoice", dollars(a.unbilled), ...(b ? [dollars(b.unbilled)] : [])],
-          ["Credit now (all periods)", dollars(a.credit)],
+          ["In draft invoices", dollars(a.draft_owed), ...(b ? [dollars(b.draft_owed)] : [])],
+          ["Awaiting an invoice", dollars(a.unstaged_owed), ...(b ? [dollars(b.unstaged_owed)] : [])],
         ];
         const csv = rows
           .map((row) => row.map((v) => '"' + String(v).replaceAll('"', '""') + '"').join(","))

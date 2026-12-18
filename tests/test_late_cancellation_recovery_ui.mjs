@@ -15,6 +15,7 @@ test('Sessions shows at most one Review action per row', () => {
   const nodes = {sessionsResultCount: {}, sessionsRows: {querySelectorAll: () => []}};
   const context = {
     state: {sessions: {offset: 0, selectedIds: new Set()}}, $: id => nodes[id],
+    settlementLabel: x => x || '',
     fmt: x => x || '', money: () => '', paymentHandlingLabel: x => x || '',
     escapeHtml: x => x, escapeAttr: x => x,
   };
@@ -93,6 +94,7 @@ test('Excluded and approved details show saved values with explicit recovery con
   const content = {};
   const context = {
     state: {editSteps: {}, participants: [], dirty: new Set()}, $: () => content,
+    featureOn: () => true, savedPayerButtons: () => '',
     firstPresent: (...values) => values.find(value => value != null), centString: x => x || '',
     fmt: x => String(x || ''), money: x => x || '', escapeAttr: x => x || '', escapeHtml: x => x || '',
     startRange: () => '', calendarLabel: () => '', appointmentBadge: () => '',

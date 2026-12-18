@@ -102,6 +102,9 @@ def get_financial_summary(
         "total_billable_cents": total_billable_cents,
         "total_invoiced_cents": total_invoiced_cents,
         "payments_applied_cents": payments_applied_cents,
+        # Same finalized invoices as Outstanding. This caps applied funds at
+        # the invoice total and counts a credit only when it settles a bill.
+        "received_on_invoices_cents": total_invoiced_cents - outstanding_cents,
         "outstanding_cents": outstanding_cents,
         # Transitional aliases preserve old API consumers while Test.35 ships.
         "draft_invoice_value_cents": draft_value_cents,

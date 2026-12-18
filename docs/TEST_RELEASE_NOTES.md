@@ -1,3 +1,18 @@
+# Jordana Billing v0.1.0-test.49
+
+Controlled beta, package version `0.1.0.post49`.
+
+## What’s new
+
+- **Review** opens with a shorter status display. **Save Session** is back in Session Details. Approval is still a separate step.
+- **Bill To** lists each saved payer once. Choose **This session only** for an exception or **This and future sessions** to set the usual payer for the same client or group. Self pay works the same way. Earlier bills stay unchanged.
+- **Clients** lets you save optional service codes by session length. A matching code replaces both the session type and minutes on invoices and receipts. Clear it for one visit to use standard billing.
+- **Payments** shows Billed, Received and Outstanding for the selected service month. Payments and credits count toward the bills they cover, even when paid later.
+- **Earnings & Reports** shows Earned, Still Owed and Total Sessions for the selected period. Still Owed includes unpaid approved visits and shows how much is in drafts.
+- **Draft invoices** save changes automatically. The footer has Add Sessions, Print Exact PDF and Review and Finalize. Print several drafts together from the invoice list.
+
+Save any open work, then choose **Check for Updates → Update and restart**.
+
 # Jordana Billing v0.1.0-test.48
 
 Controlled beta, package version `0.1.0.post48`.

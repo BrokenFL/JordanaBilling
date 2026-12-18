@@ -15,7 +15,8 @@ class FinancialSummaryUiTests(unittest.TestCase):
             "invoiceBillableValue",
             "invoiceInvoicedValue",
             "paymentsSummaryMonth",
-            "paymentsAppliedValue",
+            "paymentsBilledValue",
+            "paymentsReceivedValue",
             "paymentsOutstandingValue",
             "monthCloseMonth",
             "monthCloseChecks",
@@ -24,7 +25,7 @@ class FinancialSummaryUiTests(unittest.TestCase):
 
         self.assertIn("/api/financial-summary?month=", js)
         self.assertIn("total_billable_cents", js)
-        self.assertIn("payments_applied_cents", js)
+        self.assertIn("received_on_invoices_cents", js)
         self.assertIn("/api/month-close?month=", js)
         self.assertIn("state.financialSummary.month", js)
 

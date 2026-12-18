@@ -754,7 +754,12 @@ def _build_session_table(render: dict[str, Any], para: Any, table_header_style: 
             table_para(line.get("amount_display")),
         ])
 
-    table = LongTable(data, colWidths=_session_table_column_widths(render), repeatRows=1, hAlign="LEFT")
+    widths = _session_table_column_widths(render)
+    if len(data) > 1 and all(line.get("code_only") for line in render["lines"]):
+        widths[2] += widths.pop(3)
+        for cells in data:
+            cells.pop(3)
+    table = LongTable(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EAF0F6")),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#102A43")),

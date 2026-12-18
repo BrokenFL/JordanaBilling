@@ -79,7 +79,9 @@ for (const [input, expected] of cases) {
 
     def test_draft_invoice_editor_has_separate_date_and_participants_columns(self):
         js = Path("app/jordana_invoice/static/review.js").read_text()
-        self.assertIn("<th>Date</th><th>Participants</th><th>Session Type</th><th>Duration</th><th>Rate</th><th></th>", js)
+        self.assertIn("<th>Date</th><th>Participants</th><th>Service</th>", js)
+        self.assertIn('showDraftDuration ? "<th>Duration</th>" : ""', js)
+        self.assertIn('<th>Rate</th><th></th>', js)
         self.assertNotIn("<th>Date / participants</th>", js)
 
     def test_invoice_preview_header_has_unlabeled_date_and_number(self):
@@ -2506,13 +2508,16 @@ class ReviewLineEditingUiTests(unittest.TestCase):
         self.assertIn("returnApprovedSessionToReview(button.dataset.cid", self.js)
         self.assertIn("data-return-invoice-id", self.js)
 
-    def test_draft_invoice_can_be_deleted_from_editor(self):
+    def test_draft_invoice_cannot_be_deleted_from_editor(self):
         start = self.js.index("async function renderInvoiceEditor")
         end = self.js.index("async function showAddSessionsToDraft", start)
         section = self.js[start:end]
-        self.assertIn("Delete Draft", section)
-        self.assertIn("/delete-draft", section)
-        self.assertIn("closeInvoiceWorkspace();", section)
+        self.assertNotIn("Delete Draft", section)
+        self.assertNotIn("/delete-draft", section)
+        self.assertNotIn("Save Draft", section)
+        self.assertIn("autosave(field)", section)
+        self.assertIn("expected_revision:data.invoice.revision", section)
+        self.assertIn("Review and Finalize", section)
 
     def test_invoice_line_modal_update_endpoint_not_used_by_ui(self):
         start = self.js.index("async function renderInvoiceEditor")
@@ -2988,7 +2993,8 @@ class DraftInvoicePreviewUiTests(unittest.TestCase):
 
     def test_draft_preview_renders_canonical_html(self):
         self.assertIn("renderCanonicalInvoicePreview(data.render_model)", self.fn)
-        self.assertIn("openDraftPdfPreview", self.fn)
+        self.assertNotIn("openDraftPdfPreview", self.fn)
+        self.assertNotIn("downloadDraftPdfPreview", self.fn)
         self.assertIn("/draft-pdf", self.fn)
         self.assertNotIn("draftPdfFrame", self.fn)
 

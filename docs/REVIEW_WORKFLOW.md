@@ -66,7 +66,7 @@ An existing deliberate session payer is preserved. Valid relationship defaults m
 
 ### Organization Bill To Eligibility
 
-Bill to offers Self pay for a single confirmed participant and a button for each active saved payer covering every confirmed participant. Choosing a payer changes only this visit. A saved payer uses the exact relationship and billing party IDs. Self pay detaches the visit from the relationship and leaves the saved choice available. Payment Handling and payment method remain separate.
+Bill to offers Self pay for a single confirmed participant and a button for each active saved payer covering every confirmed participant. A saved payer uses the exact relationship and billing party IDs. Self pay detaches the visit from the relationship and leaves the saved choice available. Payment Handling and payment method remain separate.
 
 `refresh_candidate_suggestions` auto-assigns the relationship default account/billing-party to a session only when:
 - the session has no account_id and no billing_party_id, and
@@ -94,7 +94,33 @@ The delivery contact is separate from Bill To, payer, Participants, covered clie
 - Future draft invoices inherit the delivery contact and delivery method from the billing party.
 - Finalized invoices remain immutable; changing the relationship delivery contact affects future/unresolved drafts only.
 
+### Saved payer choices
+
+Bill To shows Self pay for a single confirmed client. Saved payers are grouped
+by identity. A saved setup for the current visit is preserved. Otherwise an
+exact match to the confirmed participants takes priority. Where two eligible
+setups remain ambiguous, choose the correct setup before switching.
+
+Select a payer and choose **This session only** to make a one-time change.
+Choose **This and future sessions** to make that payer the usual choice for
+the exact same client or group. Self pay works the same way. Cancel leaves
+the selection alone. The default applies when later visits open for review,
+including visits already in the queue. Earlier visits, explicit payer choices,
+saved session drafts, approved visits, invoices and payments stay unchanged.
+Jordana still reviews and approves each visit.
+
 ## Session Details
+
+Use **Save Session** below the fields to keep changes before approval.
+Choose **Approve Session** separately. To set up client codes, go to
+**Clients → Client Details → Invoice service codes**. Enter the codes for
+the lengths that apply. Use **Add another length** for other minute values.
+Adding a mapping replaces the single Test.48 default. Service codes are
+optional. A length with no matching code uses standard billing. In Review,
+clear a suggested code to print the usual session type and duration for
+just that visit. The client's saved defaults stay in place. Custom sessions
+continue to use their separate custom fields.
+
 
 The active duration choices are 30, 60, 90, 120, and Custom. Custom requires actual minutes.
 

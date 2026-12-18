@@ -9,7 +9,7 @@ The schema is additive and local-first. The operational database is authoritativ
 The current migration head is:
 
 ```text
-028_print_preferences
+030_review_payer_defaults
 ```
 
 The registered migrations are:
@@ -42,7 +42,8 @@ The registered migrations are:
 26. `026_corrected_receipts` — corrected receipt history
 27. `027_payer_credits` — additive `credit_cents` on payments and payment allocations, default zero. Existing paid amounts, allocations, draft lines and finalized snapshots remain unchanged. The migration runner verifies a backup first. On failure use the runner's rollback and verified backup recovery process.
 28. `028_print_preferences` — optional service code columns on people and sessions, a client reference for a visit override, and a separate invoice delivery event history. No existing invoice or receipt changes.
-26. `026_corrected_receipts` — immutable linked corrected-receipt snapshots and PDFs
+29. `029_duration_codes` — optional minute-to-code mapping on each client, selected minutes on saved session overrides and a print flag on invoice lines. The flag is initialized only for matching approved service codes on existing drafts. Issued documents and original minutes stay intact.
+30. `030_review_payer_defaults` — optional dated payer preferences keyed by the exact set of participant UUIDs. Each choice references its source visit, payer and optional billing relationship. Existing sessions and invoices are unchanged by the migration.
 
 Do not describe `001_base` as the current migration. It is the first migration in the active sequence.
 

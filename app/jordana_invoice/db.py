@@ -438,6 +438,7 @@ CREATE TABLE IF NOT EXISTS people (
   preferred_name TEXT,
   use_dr_on_invoices INTEGER NOT NULL DEFAULT 0,
   invoice_service_code TEXT,
+  invoice_service_codes TEXT,
   person_code TEXT UNIQUE,
   billing_email TEXT,
   billing_phone TEXT,
@@ -677,6 +678,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   invoice_service_code TEXT,
   service_code_client_id TEXT,
+  service_code_minutes INTEGER,
   candidate_id TEXT NOT NULL REFERENCES calendar_event_candidates(id),
   source_event_candidate_id TEXT,
   client_id TEXT REFERENCES clients(id),
@@ -959,6 +961,7 @@ CREATE TABLE IF NOT EXISTS invoice_line_items (
   description_snapshot TEXT NOT NULL,
   custom_service_description_snapshot TEXT,
   custom_service_code_snapshot TEXT,
+  code_only INTEGER NOT NULL DEFAULT 0,
   quantity INTEGER NOT NULL DEFAULT 1,
   unit_amount_cents INTEGER NOT NULL,
   line_amount_cents INTEGER NOT NULL,
@@ -1886,6 +1889,38 @@ def _apply_migration_028(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS delivery_by_invoice ON invoice_delivery_events(invoice_id)")
 
 
+MIGRATION_029_DURATION_CODES = "029_duration_codes"
+
+
+def _apply_migration_029(conn: sqlite3.Connection) -> None:
+    add_columns(conn, "people", {"invoice_service_codes": "TEXT"})
+    add_columns(conn, "sessions", {"service_code_minutes": "INTEGER"})
+    add_columns(conn, "invoice_line_items", {"code_only": "INTEGER NOT NULL DEFAULT 0"})
+    # Flag only pre-upgrade drafts with an explicit, matching approved code.
+    # Issued lines and their frozen print layouts must stay untouched.
+    conn.execute("""UPDATE invoice_line_items AS l SET code_only=1
+                    WHERE l.invoice_id IN (SELECT invoice_id FROM invoices WHERE status='draft')
+                    AND EXISTS (SELECT 1 FROM sessions s WHERE s.id=l.source_session_id
+                                AND s.review_status='approved' AND s.invoice_service_code!=''
+                                AND s.invoice_service_code=l.description_snapshot)""")
+
+
+MIGRATION_030_PAYER_DEFAULTS = "030_review_payer_defaults"
+
+
+def _apply_migration_030(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS review_payer_defaults (
+        default_id TEXT PRIMARY KEY,
+        participant_key TEXT NOT NULL,
+        effective_at TEXT NOT NULL,
+        source_session_id TEXT NOT NULL REFERENCES sessions(id),
+        billing_party_id TEXT NOT NULL REFERENCES billing_parties(billing_party_id),
+        account_id TEXT REFERENCES client_accounts(account_id),
+        created_at TEXT NOT NULL)""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS review_payer_by_clients
+                    ON review_payer_defaults(participant_key, effective_at)""")
+
+
 MIGRATIONS: list[tuple[str, object]] = [
     (CURRENT_SCHEMA_VERSION, _apply_migration_001),
     (MIGRATION_002_MONTHLY_INVOICE_IDENTITY, _apply_migration_002),
@@ -1915,6 +1950,8 @@ MIGRATIONS: list[tuple[str, object]] = [
     (MIGRATION_026_CORRECTED_RECEIPTS, _apply_migration_026),
     (MIGRATION_027_PAYER_CREDITS, _apply_migration_027),
     (MIGRATION_028_PRINT_PREFERENCES, _apply_migration_028),
+    (MIGRATION_029_DURATION_CODES, _apply_migration_029),
+    (MIGRATION_030_PAYER_DEFAULTS, _apply_migration_030),
 ]
 
 
@@ -2013,6 +2050,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     migrate_phase2_columns(conn)
     seed_service_catalog(conn)
     _apply_migration_028(conn)
+    _apply_migration_030(conn)
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations (migration_id, applied_at) VALUES (?, ?)",
         (CURRENT_SCHEMA_VERSION, now_iso()),
